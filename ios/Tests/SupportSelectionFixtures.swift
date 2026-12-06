@@ -5,6 +5,8 @@ func testSupportSelection() async {
     var held: CheckedContinuation<Void, Never>?
     var hold = false
     var status = 200
+    var accountLabel = "A"
+    var listRequests = 0
     var expirations: [PanelError] = []
     let api = PanelAPI(address: URL(string: "https://support.example.test/console")!) { request in
         let url = request.url!
@@ -12,13 +14,15 @@ func testSupportSelection() async {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems ?? []
         let account = query.first(where: { $0.name == "account" })?.value ?? ""
         let page = query.first(where: { $0.name == "page" })?.value ?? "0"
+        if url.path == "/api/ovh/support/tickets" { listRequests += 1 }
         let code = status
         let json: String
         if url.path == "/api/accounts" {
-            json = #"{"accounts":[{"id":"fixture-a","name":"A","zone":"EU"},{"id":"fixture-b","name":"B","zone":"US"}]}"#
+            expect(request.timeoutInterval == 20, "account requests retain the default timeout")
+            json = code == 401 ? #"{"code":"INVALID_SESSION"}"# : #"{"accounts":[{"id":"fixture-a","name":"\#(accountLabel)","zone":"EU"},{"id":"fixture-b","name":"B","zone":"US"}]}"#
         } else if code == 401 { json = #"{"code":"INVALID_SESSION"}"# }
         else if url.path.hasSuffix("/42") { json = "{\"accountId\":\"\(account)\",\"ticket\":{\"ticketId\":42},\"messages\":[]}" }
-        else { json = "{\"accountId\":\"\(account)\",\"items\":[{\"ticketId\":42}],\"page\":\(page),\"hasMore\":true,\"failedCount\":0}" }
+        else { json = "{\"accountId\":\"\(account)\",\"items\":[{\"ticketId\":42}],\"page\":\(page),\"hasMore\":false,\"failedCount\":0}" }
         if hold { hold = false; await withCheckedContinuation { held = $0 } }
         return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!)
     }
@@ -30,6 +34,30 @@ func testSupportSelection() async {
     expect(model.accountID == nil, "only explicitly listed accounts")
     await model.select(accountID: "fixture-a")
     expect(model.list.value?.accountId == "fixture-a", "explicit selection loads its list")
+    for oldStatus in [200, 401] {
+        hold = true; status = oldStatus; accountLabel = "Old"
+        let oldRefresh = Task { await model.loadAccounts() }
+        while held == nil { await Task.yield() }
+        status = 200; accountLabel = "New"
+        await model.loadAccounts()
+        held?.resume(); held = nil; await oldRefresh.value
+        expect(model.accounts.value?.first?.name == "New" && model.accounts.error == nil && expirations.isEmpty,
+               "superseded account refresh cannot replace newer accounts or expire auth (\(oldStatus))")
+    }
+    expect(listRequests == 1, "refreshing accounts alone does not reload tickets")
+    for reopen in [false, true] {
+        let beforeEntry = listRequests
+        hold = true; status = 401
+        let oldEntry = Task { await model.enter() }
+        while held == nil { await Task.yield() }
+        model.leave()
+        status = 200
+        if reopen { await model.enter() }
+        held?.resume(); held = nil; await oldEntry.value
+        expect(listRequests == beforeEntry + (reopen ? 1 : 0) && expirations.isEmpty,
+               "dismissed entry cannot reload or expire auth, even after reopening the same account")
+        if !reopen { expect(model.list.value == nil, "dismissed entry leaves no ticket snapshot") }
+    }
     hold = true
     let oldPage = Task { await model.reload() }
     while held == nil { await Task.yield() }
@@ -58,6 +86,17 @@ func testSupportSelection() async {
     held?.resume(); held = nil; await oldSession.value
     expect(expirations.isEmpty && model.accountID == nil && model.list.value == nil, "stale session cannot expire or repopulate")
     status = 200; await model.loadAccounts(); await model.select(accountID: "fixture-a")
+    status = 502
+    await model.apply(SupportFilter(page: 1, status: "closed", subject: "same filter"))
+    expect(model.list.error == .http(502) && model.list.value == nil && model.previousPage == 0,
+           "Previous stays available after a later page fails without retaining stale rows")
+    status = 200
+    if let previous = model.previousPage {
+        var filter = model.filter; filter.page = previous
+        await model.apply(filter)
+    }
+    expect(model.list.value?.page == 0 && model.previousPage == nil && model.filter.status == "closed" && model.filter.subject == "same filter",
+           "Previous recovers within the same filter and stops at the first page")
     status = 502; await model.open(42)
     expect(model.detail.value == nil && model.detail.error == .http(502), "failed messages are not empty conversation")
     hold = true

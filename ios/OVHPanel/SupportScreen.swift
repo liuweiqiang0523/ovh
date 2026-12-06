@@ -50,12 +50,15 @@ struct SupportScreen: View {
                                 }
                             }
                         }
-                        HStack {
-                            Button("上一页") { page(list.page - 1) }.disabled(list.page == 0)
-                            Spacer(); Text("第 \(list.page + 1) 页"); Spacer()
-                            Button("下一页") { page(list.page + 1) }.disabled(!list.hasMore || list.page >= 100000)
-                        }
                     }
+                    HStack {
+                        Button("上一页") { if let previous = model.previousPage { page(previous) } }
+                            .disabled(model.previousPage == nil || model.loadingList)
+                        Spacer(); Text("第 \(model.filter.page + 1) 页"); Spacer()
+                        Button("下一页") { page(model.filter.page + 1) }
+                            .disabled(model.list.value?.hasMore != true || model.filter.page >= 100000 || model.loadingList)
+                    }
+                    .buttonStyle(.borderless)
                     Button("刷新工单") { Task { await model.reload() } }.disabled(model.loadingList)
                 }
             }
@@ -64,7 +67,7 @@ struct SupportScreen: View {
             }
         }
         .navigationTitle("支持工单")
-        .task { await model.loadAccounts(); if model.accountID != nil { await model.reload() } }
+        .task { await model.enter() }
         .onDisappear { model.leave() }
         .sheet(isPresented: $showingDetail, onDismiss: { model.closeDetail() }) {
             NavigationStack {

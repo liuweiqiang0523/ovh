@@ -14,6 +14,8 @@ final class SupportModel: ObservableObject {
     private var api: PanelAPI?
     private var token: String?
     private var generation = UUID()
+    private var entryID = UUID()
+    private var accountsID = UUID()
     private var listID = UUID()
     private var detailID = UUID()
     private let expired: (PanelError) -> Void
@@ -25,15 +27,25 @@ final class SupportModel: ObservableObject {
         list = .init(); detail = .init(); selectedID = nil; loadingList = false; loadingDetail = false
     }
     func connect(_ api: PanelAPI, token: String?) { disconnect(); self.api = api; self.token = token }
+    func enter() async {
+        guard !Task.isCancelled else { return }
+        let entry = UUID(); entryID = entry
+        let scope = generation
+        await loadAccounts()
+        // The explicit account survives navigation; it cannot identify this visit.
+        guard generation == scope, entryID == entry, !Task.isCancelled else { return }
+        await reload()
+    }
     func loadAccounts() async {
         guard let api else { return }
         let scope = generation
+        let read = UUID(); accountsID = read
         do {
             let rows = try await api.accounts(token)
-            guard generation == scope else { return }
+            guard generation == scope, accountsID == read, !Task.isCancelled else { return }
             accounts.apply(.success(rows))
         } catch {
-            guard generation == scope else { return }
+            guard generation == scope, accountsID == read, !Task.isCancelled else { return }
             accounts = .init(); let error = failure(error); accounts.apply(.failure(error)); expire(error)
         }
     }
@@ -46,6 +58,8 @@ final class SupportModel: ObservableObject {
         self.filter = filter; listID = UUID(); closeDetail(); list = .init()
         await reload()
     }
+    var previousPage: Int? { filter.valid && filter.page > 0 ? filter.page - 1 : nil }
+
     func reload() async {
         guard let api, let accountID else { return }
         let read = UUID(); listID = read

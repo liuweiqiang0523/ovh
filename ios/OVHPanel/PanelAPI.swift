@@ -489,16 +489,23 @@ struct PanelAPI {
 
     func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
                             query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse, Data) throws -> Void)? = nil,
-                            mapHTTPError: ((Int, String?, Data) -> PanelError?)? = nil) async throws -> T {
+                            mapHTTPError: ((Int, String?, Data) -> PanelError?)? = nil,
+                            formEncodedQuery: Bool = false, timeout: TimeInterval = 20) async throws -> T {
         // The web client uses origin-root /api even when its entry URL contains a path.
         guard PanelAddress.isHTTPS(address), var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else {
             throw PanelError.invalidResponse
         }
         parts.path = path
         parts.queryItems = query
+        if formEncodedQuery {
+            // Go parses '+' as space and rejects raw ';'. Work on the already encoded query.
+            parts.percentEncodedQuery = parts.percentEncodedQuery?
+                .replacingOccurrences(of: "+", with: "%2B")
+                .replacingOccurrences(of: ";", with: "%3B")
+        }
         parts.fragment = nil
         guard let url = parts.url else { throw PanelError.invalidResponse }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpShouldHandleCookies = false
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
