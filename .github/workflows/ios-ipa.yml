@@ -4,6 +4,7 @@ name: iOS unsigned IPA
 on:
   push:
     branches: [ios-ipa]
+  workflow_dispatch:
 
 permissions:
   contents: read
