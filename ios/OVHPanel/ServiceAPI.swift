@@ -176,7 +176,126 @@ enum ServiceAction: Equatable {
     }
 }
 
+struct VPSSnapshot: Decodable, Equatable {
+    let id: String
+    let creationDate: String
+    let description, region: String?
+
+    private enum Keys: CodingKey { case id, creationDate, description, region }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        if let raw = try? fields.decode(String.self, forKey: .id) { id = raw }
+        else { id = String(try fields.decode(Int64.self, forKey: .id)) }
+        creationDate = try fields.decode(String.self, forKey: .creationDate)
+        description = try fields.decodeIfPresent(String.self, forKey: .description)
+        region = try fields.decodeIfPresent(String.self, forKey: .region)
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !creationDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PanelError.invalidResponse }
+    }
+}
+
+enum VPSSnapshotAction: Equatable {
+    case create(String), rename(String), delete, revert
+
+    var title: String {
+        switch self {
+        case .create: return "创建快照"
+        case .rename: return "修改快照描述"
+        case .delete: return "删除快照"
+        case .revert: return "回滚到此快照"
+        }
+    }
+
+    var description: String? {
+        switch self {
+        case .create(let description), .rename(let description): return description
+        case .delete, .revert: return nil
+        }
+    }
+
+    var destructive: Bool { self == .delete || self == .revert }
+
+    var effect: String {
+        switch self {
+        case .create: return "创建快照期间 VPS 可能暂停，网络和服务可能暂时中断。"
+        case .rename: return "仅修改描述，不改变快照内容或 VPS 当前状态。面板无法锁定快照 ID；若其他客户端在核对后替换快照，可能会改到新快照的描述。"
+        case .delete: return "永久删除此恢复点，无法撤销。不会改变 VPS 当前磁盘内容，也不会触发回滚。"
+        case .revert: return "文件系统恢复到快照创建时的状态。此后的所有磁盘改动将丢失，无法撤销。VPS 将自动重启，重启期间服务不可用。"
+        }
+    }
+}
+
+struct VPSAutomatedBackup: Decodable {
+    let rotation: Int
+    let schedule, state: String
+}
+
 extension PanelAPI {
+    private struct SnapshotEnvelope: Decodable {
+        let snapshot: VPSSnapshot?
+        private enum Keys: CodingKey { case snapshot }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            snapshot = try fields.decode(VPSSnapshot?.self, forKey: .snapshot)
+        }
+    }
+
+    private struct DescriptionBody: Encodable { let description: String? }
+
+    func applySnapshotAction(_ action: VPSSnapshotAction, to target: ServiceTarget, token: String?) async throws -> String? {
+        guard target.kind == .vps else { throw PanelError.invalidResponse }
+        let query = try scope(target.accountID)
+        let path = try servicePath(target, "snapshot")
+        let encoder = JSONEncoder()
+        let response: ServiceEnvelope<PowerAck>
+        switch action {
+        case .create(let description):
+            response = try await send(path, token: token, method: "POST",
+                body: encoder.encode(DescriptionBody(description: description.isEmpty ? nil : description)), query: query)
+        case .rename(let description):
+            response = try await send(path, token: token, method: "PUT",
+                body: encoder.encode(DescriptionBody(description: description)), query: query)
+        case .delete, .revert:
+            // The server would mutate whichever snapshot currently occupies the slot.
+            throw PanelError.invalidResponse
+        }
+        return response.value.identifier
+    }
+
+    private struct BackupEnvelope: Decodable {
+        let automatedBackup: VPSAutomatedBackup?
+        private enum Keys: CodingKey { case automatedBackup }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            automatedBackup = try fields.decode(VPSAutomatedBackup?.self, forKey: .automatedBackup)
+        }
+    }
+
+    func vpsSnapshot(_ target: ServiceTarget, token: String?) async throws -> VPSSnapshot? {
+        guard target.kind == .vps else { throw PanelError.invalidResponse }
+        let result: SnapshotEnvelope = try await serviceRead(target, "snapshot", token: token)
+        return result.snapshot
+    }
+
+    private struct TaskEnvelope: Decodable { let task: ServiceTasks.Entry }
+
+    func vpsSnapshotCreateTask(_ target: ServiceTarget, id: String, token: String?) async throws -> ServiceTasks.Entry {
+        guard target.kind == .vps, let number = Int64(id), number > 0, String(number) == id else {
+            throw PanelError.invalidResponse
+        }
+        let result: TaskEnvelope = try await serviceRead(target, "tasks/\(id)", token: token)
+        guard result.task.identifier == id, result.task.operation == "createSnapshot" else {
+            throw PanelError.invalidResponse
+        }
+        return result.task
+    }
+
+    func vpsAutomatedBackup(_ target: ServiceTarget, token: String?) async throws -> VPSAutomatedBackup? {
+        guard target.kind == .vps else { throw PanelError.invalidResponse }
+        let result: BackupEnvelope = try await serviceRead(target, "automated-backup", token: token)
+        return result.automatedBackup
+    }
+
     private struct ServiceEnvelope<Value: Decodable>: Decodable {
         let value: Value
         private enum Keys: String, CodingKey { case success }

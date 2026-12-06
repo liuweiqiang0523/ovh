@@ -18,12 +18,12 @@ enum PanelAddress {
 
     static func isHTTPS(_ url: URL) -> Bool { origin(url) != nil }
 
-    private struct Origin: Equatable {
+    struct Origin: Hashable {
         let host: String
         let port: Int
     }
 
-    private static func origin(_ url: URL) -> Origin? {
+    static func origin(_ url: URL) -> Origin? {
         guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.percentEncodedUser == nil, parts.percentEncodedPassword == nil else { return nil }

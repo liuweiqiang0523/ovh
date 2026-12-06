@@ -80,7 +80,7 @@ struct ServiceManagementScreen: View {
 
 @MainActor
 struct ServiceManagementDetail: View {
-    private enum Page: String, CaseIterable { case overview = "概览", network = "网络", operations = "操作" }
+    private enum Page: String, CaseIterable { case overview = "概览", network = "网络", operations = "操作", snapshots = "快照" }
     @ObservedObject var model: ServiceManagementModel
     let target: ServiceTarget
     @AppStorage("serviceManagementHideNetwork") private var hidden = false
@@ -90,6 +90,10 @@ struct ServiceManagementDetail: View {
     @State private var aliasDraft = ""
     @State private var editingAlias = false
     @State private var aliasApproval: ServiceManagementModel.Approval?
+    @State private var snapshotApproval: ServiceManagementModel.SnapshotApproval?
+    @State private var snapshotDescription = ""
+
+    private var showingSnapshots: Bool { page == .snapshots && model.selected == target }
 
     var body: some View {
         List {
@@ -103,7 +107,7 @@ struct ServiceManagementDetail: View {
                 management(row)
                 Section {
                     Picker("详情", selection: $page) {
-                        ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        ForEach(Page.allCases.filter { $0 != .snapshots || target.kind == .vps }, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -111,20 +115,25 @@ struct ServiceManagementDetail: View {
                 case .overview: overview(row)
                 case .network: network(row)
                 case .operations: operations(row)
+                case .snapshots: if showingSnapshots { snapshots }
                 }
             } else { Notice(text: "此服务不在当前账户的列表中。") }
         }
         .navigationTitle(hidden ? target.kind.title : model.summary(target).map(model.displayName) ?? target.kind.title)
         .task(id: target) { await model.open(target) }
+        .task(id: showingSnapshots) {
+            if showingSnapshots { await refreshSnapshots() }
+        }
         .onDisappear { dismissApproval(); model.close(target) }
+        .onChange(of: page) { if $0 != .snapshots { model.invalidateSnapshotReview() } }
         .onChange(of: scenePhase) { phase in if phase != .active { dismissApproval() } }
-        .refreshable { await model.refresh(target) }
+        .refreshable { await refreshPage() }
         .toolbar {
             ToolbarItem {
-                Button { Task { await model.refresh(target) } } label: {
-                    Label("刷新服务详情", systemImage: "arrow.clockwise")
+                Button { Task { await refreshPage() } } label: {
+                    Label(showingSnapshots ? "刷新快照" : "刷新服务详情", systemImage: "arrow.clockwise")
                 }
-                .disabled(model.isLoadingManagement || model.isLoadingList || model.isWriting)
+                .disabled(model.isWriting || (showingSnapshots ? model.isLoadingSnapshot : model.isLoadingManagement || model.isLoadingList))
             }
         }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
@@ -160,9 +169,123 @@ struct ServiceManagementDetail: View {
             }
             .interactiveDismissDisabled()
         }
+        .sheet(item: $snapshotApproval) { reviewed in
+            snapshotReview(reviewed)
+                .interactiveDismissDisabled()
+        }
+    }
+
+    private func refreshPage() async {
+        if showingSnapshots { await refreshSnapshots() }
+        else { await model.refresh(target) }
+    }
+
+    private func refreshSnapshots() async {
+        async let backup: Void = model.loadAutomatedBackup(target)
+        await model.loadSnapshots(target)
+        await backup
+    }
+
+    @ViewBuilder private var snapshots: some View {
+        Section {
+            if model.isWriting { ProgressView("正在核对或提交操作…") }
+            if let notice = model.snapshotReceiptNotice(for: target) ?? model.snapshotNotice {
+                switch notice {
+                case .accepted(let action, let taskID):
+                    Text("\(action.title)请求已受理，尚未核实结果。请刷新快照。")
+                    if let taskID { fact("OVH 任务", "#\(taskID)") }
+                case .changed: Notice(text: "快照已变化，未提交操作。请核对当前快照后重新确认。")
+                case .preflightFailed(let error): Notice(text: "无法核对快照，未提交操作。\(error.message)")
+                case .uncertain(let error):
+                    Notice(text: "未能确认操作结果。\(error.message) 请刷新核对；不要再次提交。若仍无法核实，请在 OVH 控制台或联系管理员核查。")
+                case .reconciled(let action, let taskID, let state):
+                    Text(state.map { "\(action.title)：已核对 OVH 任务状态（\($0)）。" } ?? "\(action.title)：已核实结果。")
+                    if let taskID { fact("OVH 任务", "#\(taskID)") }
+                }
+            }
+            if model.isLoadingSnapshot { ProgressView("正在读取快照…") }
+            if let error = model.snapshot.error {
+                Notice(text: error == .http(404) ? "此面板的快照接口不可用（HTTP 404）。" : "无法读取快照。\(error.message)")
+            } else if let current = model.snapshot.value {
+                if let current {
+                    fact("快照 ID", current.id)
+                    fact("创建时间", current.creationDate)
+                    fact("区域", current.region)
+                    fact("当前描述", current.description)
+                } else { Text("暂无快照。") }
+                let disabled = model.snapshotBlocker(for: target) != nil || scenePhase != .active
+                TextField(current == nil ? "描述（可选）" : "新描述（留空清除）", text: $snapshotDescription, axis: .vertical)
+                    .disabled(disabled)
+                    .onAppear { snapshotDescription = current?.description ?? "" }
+                    .onChange(of: current) { snapshotDescription = $0?.description ?? "" }
+                if let current {
+                    snapshotButton(.rename(snapshotDescription), disabled: disabled || snapshotDescription.utf8.elementsEqual((current.description ?? "").utf8))
+                } else { snapshotButton(.create(snapshotDescription), disabled: disabled) }
+            } else if !model.isLoadingSnapshot { Text("尚未取得快照状态，请手动刷新。") }
+            if !model.isLoadingSnapshot, let reason = model.snapshotBlocker(for: target) { actionHint(reason) }
+        } header: { Text("VPS 快照") } footer: { Text("免费档通常只保留一个快照。面板无法按快照 ID 原子校验，iOS 不提供删除或回滚。") }
+        Section("自动备份 · 只读") {
+            if model.isLoadingBackup { ProgressView("正在读取自动备份…") }
+            if let error = model.automatedBackup.error {
+                Notice(text: error == .http(404) ? "此面板的自动备份接口不可用（HTTP 404）。" : "无法读取自动备份。\(error.message)")
+            } else if let info = model.automatedBackup.value {
+                if let info {
+                    fact("状态", info.state)
+                    fact("计划", info.schedule)
+                    fact("轮换", String(info.rotation))
+                } else { Text("此 VPS 未订阅自动备份，或 OVH 未提供此功能。") }
+            }
+        }
+    }
+
+    private func snapshotButton(_ action: VPSSnapshotAction, disabled: Bool) -> some View {
+        Button("\(action.title)…") {
+            snapshotApproval = model.prepareSnapshot(action, for: target)
+        }
+        .disabled(disabled)
+    }
+
+    private func snapshotReview(_ reviewed: ServiceManagementModel.SnapshotApproval) -> some View {
+        NavigationStack {
+            Form {
+                Section("操作对象") {
+                    fact("账户", "\(reviewed.accountLabel) · \(reviewed.target.accountID)")
+                    fact("VPS", reviewed.target.name)
+                    if let current = reviewed.snapshot {
+                        fact("快照 ID", current.id)
+                        fact("创建时间", current.creationDate)
+                        fact("当前描述", current.description)
+                    } else { Text("当前没有快照。") }
+                    if let description = reviewed.action.description {
+                        LabeledContent("提交的描述") { Text(verbatim: description.isEmpty ? "（空）" : description) }
+                    }
+                }
+                Section("操作影响") {
+                    Text(reviewed.action.effect)
+                    Button("确认：\(reviewed.action.title)") {
+                        guard scenePhase == .active, model.canConfirmSnapshot(reviewed) else { return }
+                        snapshotApproval = nil
+                        Task { await model.confirmSnapshot(reviewed) }
+                    }
+                    .panelPrimaryAction()
+                    .disabled(scenePhase != .active || !model.canConfirmSnapshot(reviewed))
+                }
+            }
+            .navigationTitle(reviewed.action.title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        model.cancelSnapshot(reviewed)
+                        snapshotApproval = nil
+                    }
+                }
+            }
+        }
     }
 
     private func dismissApproval() {
+        model.invalidateSnapshotReview()
+        snapshotApproval = nil
         if let approval { model.cancel(approval) }
         approval = nil
         cancelAliasApproval()

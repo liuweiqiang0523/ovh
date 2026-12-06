@@ -17,6 +17,51 @@ struct ServiceDetailSnapshot {
 @MainActor
 final class ServiceManagementModel: ObservableObject {
     enum Notice: Equatable { case accepted(ServiceAction, taskID: String?), uncertain(PanelError) }
+    enum SnapshotNotice: Equatable {
+        case accepted(VPSSnapshotAction, taskID: String?)
+        case changed, preflightFailed(PanelError), uncertain(PanelError)
+        case reconciled(VPSSnapshotAction, taskID: String?, state: String?)
+    }
+    struct SnapshotApproval: Identifiable {
+        let id = UUID()
+        let target: ServiceTarget
+        let accountLabel: String
+        let action: VPSSnapshotAction
+        let snapshot: VPSSnapshot?
+    }
+
+    @Published private(set) var snapshot = DashboardSection<VPSSnapshot?>()
+    @Published private(set) var automatedBackup = DashboardSection<VPSAutomatedBackup?>()
+    @Published private(set) var isLoadingSnapshot = false
+    @Published private(set) var isLoadingBackup = false
+    @Published private(set) var snapshotNotice: SnapshotNotice?
+    @Published private var snapshotApprovalID: UUID?
+    private var snapshotPreflightID: UUID?
+
+    private struct SnapshotReceiptKey: Hashable {
+        let origin: PanelAddress.Origin
+        let target: ServiceTarget
+    }
+    private struct SnapshotReceipt {
+        let approval: SnapshotApproval
+        var outcome: SnapshotNotice?
+        var taskID: String? {
+            if case .accepted(_, let id) = outcome { return id }
+            return nil
+        }
+    }
+    // App-lifetime receipts survive detail, account and session changes. Scope to the
+    // API origin, not the saved entry path or the current token.
+    @Published private var snapshotReceipts: [SnapshotReceiptKey: SnapshotReceipt] = [:]
+
+    private func snapshotReceiptKey(_ target: ServiceTarget) -> SnapshotReceiptKey? {
+        guard let api, let origin = PanelAddress.origin(api.address) else { return nil }
+        return SnapshotReceiptKey(origin: origin, target: target)
+    }
+
+    func snapshotReceiptNotice(for target: ServiceTarget) -> SnapshotNotice? {
+        snapshotReceiptKey(target).flatMap { snapshotReceipts[$0]?.outcome }
+    }
     struct Approval: Identifiable {
         let id = UUID()
         let target: ServiceTarget
@@ -88,6 +133,17 @@ final class ServiceManagementModel: ObservableObject {
         managementReady = false
         notice = nil
         approvalID = nil
+        snapshot = .init()
+        automatedBackup = .init()
+        isLoadingSnapshot = false
+        isLoadingBackup = false
+        snapshotNotice = nil
+        invalidateSnapshotReview()
+    }
+
+    func invalidateSnapshotReview() {
+        snapshotApprovalID = nil
+        snapshotPreflightID = nil
     }
 
     func loadAccounts() async {
@@ -95,6 +151,7 @@ final class ServiceManagementModel: ObservableObject {
         let generation = session
         isLoadingAccounts = true
         approvalID = nil
+        invalidateSnapshotReview()
         defer { if session == generation { isLoadingAccounts = false } }
         let result = await attempt { try await api.accounts(token) }
         guard session == generation, !Task.isCancelled, !expired(result) else { return }
@@ -127,6 +184,7 @@ final class ServiceManagementModel: ObservableObject {
         let token = self.token
         isLoadingList = true
         approvalID = nil
+        invalidateSnapshotReview()
         defer { if scope == scopeID { isLoadingList = false } }
         let result = await attempt { try await api.ownedServices(kind, accountID: accountID, token: token) }
         guard scope == scopeID, !Task.isCancelled, !expired(result) else { return }
@@ -385,6 +443,172 @@ final class ServiceManagementModel: ObservableObject {
         if case .failure(.rateLimited) = result { return }
         await reloadList()
         if selectionID == selection { await reloadManagement(approval.target) }
+    }
+
+    func loadSnapshots(_ target: ServiceTarget) async {
+        guard selected == target, target.kind == .vps, !isLoadingSnapshot,
+              !isWriting, !Task.isCancelled, let api else { return }
+        invalidateSnapshotReview()
+        let id = selection
+        let token = self.token
+        isLoadingSnapshot = true
+        defer { if selection == id { isLoadingSnapshot = false } }
+        if services.error != nil { await reloadList() }
+        guard selection == id, !Task.isCancelled else { return }
+        await readSnapshotAndReconcile(target, selectionID: id, api: api, token: token)
+    }
+
+    private func readSnapshotAndReconcile(_ target: ServiceTarget, selectionID: UUID, api: PanelAPI, token: String?) async {
+        guard selection == selectionID, !Task.isCancelled, let key = snapshotReceiptKey(target) else { return }
+        let receipt = snapshotReceipts[key]
+        var terminalState: String?
+        if let taskID = receipt?.taskID {
+            let result = await attempt { try await api.vpsSnapshotCreateTask(target, id: taskID, token: token) }
+            guard selection == selectionID, !Task.isCancelled, !expired(result) else { return }
+            if case .failure(.rateLimited) = result { return }
+            if case .success(let task) = result, let state = task.status, Self.finishedStates.contains(state) {
+                terminalState = state
+            }
+        }
+        // Read the slot after the task check so a pre-completion read cannot unlock writes.
+        let result = await attempt { try await api.vpsSnapshot(target, token: token) }
+        guard selection == selectionID, !Task.isCancelled, !expired(result) else { return }
+        snapshot.apply(result)
+        guard let receipt, receipt.outcome != nil, snapshotReceipts[key]?.approval.id == receipt.approval.id,
+              case .success(let current) = result else { return }
+        let observed: Bool
+        switch receipt.approval.action {
+        case .create(let description):
+            // The write preflight proved the slot empty. A nonempty matching description
+            // is positive evidence of the requested result, not proof of who created it.
+            observed = !description.isEmpty && current.map { Self.exact($0.description ?? "", description) } == true
+        case .rename(let description):
+            observed = current.map {
+                $0.id == receipt.approval.snapshot?.id && $0.creationDate == receipt.approval.snapshot?.creationDate &&
+                Self.exact($0.description ?? "", description)
+            } == true
+        case .delete, .revert: observed = false
+        }
+        // A successful create task with an empty readback can still be propagating.
+        // For a known task, do not override a pending or unreadable state with a guess.
+        if receipt.taskID != nil {
+            guard let terminalState, terminalState != "done" || current != nil else { return }
+        } else {
+            guard observed else { return }
+        }
+        snapshotReceipts[key] = nil
+        snapshotNotice = .reconciled(receipt.approval.action, taskID: receipt.taskID, state: terminalState)
+    }
+
+    func loadAutomatedBackup(_ target: ServiceTarget) async {
+        guard selected == target, target.kind == .vps, !isLoadingBackup,
+              !Task.isCancelled, let api else { return }
+        let id = selection
+        isLoadingBackup = true
+        defer { if selection == id { isLoadingBackup = false } }
+        let result = await attempt { try await api.vpsAutomatedBackup(target, token: token) }
+        guard selection == id, !Task.isCancelled, !expired(result) else { return }
+        automatedBackup.apply(result)
+    }
+
+    func snapshotBlocker(for target: ServiceTarget) -> String? {
+        guard target.kind == .vps, selected == target else { return "请重新选择 VPS。" }
+        if let reason = commonUnavailableReason() { return reason }
+        if isLoadingSnapshot { return "正在读取快照。" }
+        if let key = snapshotReceiptKey(target), snapshotReceipts[key] != nil {
+            return "上次快照写入尚未核实。请刷新核对任务或快照结果；不要重试提交。"
+        }
+        if snapshot.error != nil || snapshot.value == nil { return "无法确认快照状态，请刷新。" }
+        if summary(target)?.lockStatus?.hasPrefix("locked") == true { return "VPS 已被 OVH 锁定。" }
+        return nil
+    }
+
+    func prepareSnapshot(_ action: VPSSnapshotAction, for target: ServiceTarget) -> SnapshotApproval? {
+        guard snapshotBlocker(for: target) == nil, let current = snapshot.value,
+              let account = accounts.value?.first(where: { $0.id == target.accountID }) else { return nil }
+        switch action {
+        case .create: guard current == nil else { return nil }
+        case .rename(let description):
+            guard let current, !Self.exact(description, current.description ?? "") else { return nil }
+        case .delete, .revert: return nil
+        }
+        let approval = SnapshotApproval(target: target, accountLabel: account.label, action: action, snapshot: current)
+        approvalID = nil
+        snapshotApprovalID = approval.id
+        return approval
+    }
+
+    private static func exact(_ lhs: String, _ rhs: String) -> Bool { lhs.utf8.elementsEqual(rhs.utf8) }
+
+    func cancelSnapshot(_ approval: SnapshotApproval) {
+        if snapshotApprovalID == approval.id { snapshotApprovalID = nil }
+        if snapshotPreflightID == approval.id { snapshotPreflightID = nil }
+    }
+
+    func canConfirmSnapshot(_ approval: SnapshotApproval) -> Bool {
+        !approval.action.destructive && snapshotApprovalID == approval.id && snapshotBlocker(for: approval.target) == nil
+    }
+
+    func confirmSnapshot(_ approval: SnapshotApproval) async {
+        guard canConfirmSnapshot(approval), !Task.isCancelled,
+              let api, let key = snapshotReceiptKey(approval.target) else {
+            cancelSnapshot(approval)
+            return
+        }
+        let generation = session
+        let id = selection
+        let target = approval.target
+        let token = self.token
+        snapshotApprovalID = nil
+        approvalID = nil
+        snapshotPreflightID = approval.id
+        snapshotNotice = nil
+        isWriting = true
+        defer {
+            if session == generation { isWriting = false }
+            if snapshotPreflightID == approval.id { snapshotPreflightID = nil }
+        }
+        // The server mutates the current snapshot, not an immutable snapshot URL.
+        // Re-read immediately before writing; the API has no atomic compare-and-swap.
+        let preflight = await attempt { try await api.vpsSnapshot(target, token: token) }
+        guard selection == id, snapshotPreflightID == approval.id, !Task.isCancelled,
+              !isLoadingAccounts, !isLoadingList, !expired(preflight) else { return }
+        snapshot.apply(preflight)
+        switch preflight {
+        case .failure(let error): snapshotNotice = .preflightFailed(error); return
+        case .success(let current):
+            guard current == approval.snapshot else { snapshotNotice = .changed; return }
+        }
+        snapshotPreflightID = nil
+        snapshotReceipts[key] = SnapshotReceipt(approval: approval)
+        snapshot = .init()
+        let createsSnapshot: Bool
+        if case .create = approval.action { createsSnapshot = true } else { createsSnapshot = false }
+        if createsSnapshot {
+            detail.tasks = .init()
+            managementReady = false
+        }
+        let result = await attempt { try await api.applySnapshotAction(approval.action, to: target, token: token) }
+        let outcome: SnapshotNotice
+        switch result {
+        case .success(let taskID):
+            if createsSnapshot { outcome = .accepted(approval.action, taskID: taskID) }
+            else { outcome = .reconciled(approval.action, taskID: nil, state: nil) } // synchronous PUT acknowledgment
+        case .failure(let error): outcome = .uncertain(error)
+        }
+        if snapshotReceipts[key]?.approval.id == approval.id {
+            if case .reconciled = outcome { snapshotReceipts[key] = nil }
+            else { snapshotReceipts[key]?.outcome = outcome }
+        }
+        guard session == generation, !expired(result), selection == id else { return }
+        snapshotNotice = outcome
+        // A failed response may follow an accepted write; never replay it.
+        guard !Task.isCancelled else { return }
+        if case .failure(.rateLimited) = result { return }
+        await readSnapshotAndReconcile(target, selectionID: id, api: api, token: token)
+        if createsSnapshot, selection == id, snapshot.value != nil {
+            await reloadManagement(target)
+        }
     }
 
     private func expired<T>(_ result: Result<T, PanelError>) -> Bool {
