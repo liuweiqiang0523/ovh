@@ -1,6 +1,25 @@
 import Foundation
 
 @MainActor
+private final class SnapshotFixtureReceiptStorage: ServiceReceiptStorage {
+    var denyRead = false
+    var failArtifact: URL?
+    private(set) var artifactWrites: [URL] = []
+    lazy var storage = LocalServiceReceiptStorage(file: file) { [unowned self] data, url, options in
+        artifactWrites.append(url)
+        if url == failArtifact { throw CocoaError(.fileWriteNoPermission) }
+        try data.write(to: url, options: options)
+    }
+    private let file: URL
+    init(file: URL) { self.file = file }
+    func read() throws -> Data? {
+        if denyRead { throw CocoaError(.fileReadNoPermission) }
+        return try storage.read()
+    }
+    func write(_ data: Data) throws { try storage.write(data) }
+}
+
+@MainActor
 func testSnapshotReads() async throws {
     let address = URL(string: "https://snapshot.example.test:8443/console")!
     let target = ServiceTarget(accountID: "fixture-a", kind: .vps, name: "vps.fixture.test")
@@ -69,6 +88,9 @@ func testSnapshotWorkflow() async throws {
     var expectedDescription: String? = "before"
     var taskState = "done"
     var taskID = "9007199254740993"
+    var taskWireID: String?
+    var createReceiptID = "9007199254740993"
+    var duringWrite: (() async throws -> Void)?
     var listStatus = 200
     var exactTaskReads = 0
     var holdRead = false
@@ -89,7 +111,8 @@ func testSnapshotWorkflow() async throws {
             json = #"{"success":true,"vps":[{"serviceName":"vps.fixture.test"},{"serviceName":"other.fixture.test"}]}"#
         case ("GET", path + "/tasks/9007199254740993"):
             exactTaskReads += 1
-            json = #"{"success":true,"task":{"id":"\#(taskID)","type":"createSnapshot","state":"\#(taskState)"}}"#
+            let wireID = taskWireID ?? "\"\(taskID)\""
+            json = #"{"success":true,"task":{"id":\#(wireID),"type":"createSnapshot","state":"\#(taskState)"}}"#
         case ("GET", "/api/server-control/aliases"): json = "{}"
         case ("GET", _) where url.path.hasSuffix("/tasks"): json = #"{"success":true,"tasks":[]}"#
         case ("GET", _) where url.path.hasSuffix("/serviceinfo"): json = #"{"success":true,"serviceInfo":{}}"#
@@ -120,16 +143,22 @@ func testSnapshotWorkflow() async throws {
                 fatalError("destructive snapshot requests must never reach transport")
             default: fatalError("unexpected snapshot write")
             }
+            try await duringWrite?()
             status = writeStatus
             if let snapshotOnWrite { record = snapshotOnWrite }
-            json = method == "PUT" ? #"{"success":true}"# : #"{"success":true,"task":{"id":9007199254740993}}"#
+            json = method == "PUT" ? #"{"success":true}"# : #"{"success":true,"task":{"id":\#(createReceiptID)}}"#
         default: fatalError("unexpected fixture route: \(url.path)")
         }
         if request.httpBody != nil { expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json", "write content type") }
         return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
     let client = PanelAPI(address: address, transport: transport)
-    let model = ServiceManagementModel { _ in fatalError("unexpected expiry") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("receipts.json")
+    let failedInitFile = directory.appendingPathComponent("interrupted.json")
+    var storage = SnapshotFixtureReceiptStorage(file: failedInitFile)
+    var model = ServiceManagementModel(receiptStorage: storage) { _ in fatalError("unexpected expiry") }
     model.connect(client, token: nil)
     await model.loadAccounts()
     await model.select(accountID: "fixture-a", kind: .vps)
@@ -146,13 +175,48 @@ func testSnapshotWorkflow() async throws {
     model.cancelSnapshot(cancelled)
     await model.confirmSnapshot(cancelled)
     expect(writes.isEmpty, "review and cancel cause no write")
+    let initMarker = failedInitFile.appendingPathExtension("initialized")
+    let unsavable = model.prepareSnapshot(.create("before"), for: target)!
+    storage.failArtifact = initMarker
+    await model.confirmSnapshot(unsavable)
+    let fm = FileManager.default
+    expect(writes.isEmpty && model.snapshotNotice == .preflightFailed(.receiptStorageUnavailable) &&
+           storage.artifactWrites == [initMarker] && !fm.fileExists(atPath: failedInitFile.path) && !fm.fileExists(atPath: initMarker.path),
+           "a failed marker write prevents both ledger publication and dispatch")
+
+    let interrupted = model.prepareSnapshot(.create("before"), for: target)!
+    storage.failArtifact = failedInitFile
+    await model.confirmSnapshot(interrupted)
+    expect(writes.isEmpty && model.snapshotNotice == .preflightFailed(.receiptStorageUnavailable) &&
+           storage.artifactWrites == [initMarker, initMarker, failedInitFile] &&
+           fm.fileExists(atPath: initMarker.path) && !fm.fileExists(atPath: failedInitFile.path),
+           "a failed first ledger write leaves the marker-only crash state and sends no request")
+    let afterCrash = ServiceManagementModel(receiptStorage: LocalServiceReceiptStorage(file: failedInitFile)) { _ in
+        fatalError("unexpected expiry")
+    }
+    afterCrash.connect(client, token: nil)
+    await afterCrash.loadAccounts()
+    await afterCrash.select(accountID: "fixture-a", kind: .vps)
+    await afterCrash.open(target)
+    await afterCrash.loadSnapshots(target)
+    expect(afterCrash.prepareSnapshot(.create("before"), for: target) == nil && writes.isEmpty,
+           "marker-only restart must not authorize a fresh approval")
+
+    // Start the happy path in a genuinely new synthetic store.
+    storage = SnapshotFixtureReceiptStorage(file: file)
+    model = ServiceManagementModel(receiptStorage: storage) { _ in fatalError("unexpected expiry") }
+    model.connect(client, token: nil)
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    await model.loadSnapshots(target)
     let create = model.prepareSnapshot(.create("before"), for: target)!
     expect(create.target == target && create.snapshot == nil && writes.isEmpty, "creation review freezes target and empty slot")
     snapshotOnWrite = snapshot(7)
     await model.confirmSnapshot(create)
     await model.confirmSnapshot(create)
     expect(writes == ["POST " + path + "/snapshot"] && model.snapshot.value.flatMap { $0 }?.description == "before", "single creation with readback")
-    expect(model.snapshotNotice == .reconciled(.create("before"), taskID: "9007199254740993", state: "done"), "reconciled receipt preserves exact task ID")
+    expect(model.snapshotNotice == .reconciled(.snapshotCreate, taskID: "9007199254740993", state: "done"), "reconciled receipt preserves exact task ID")
 
     for action in [VPSSnapshotAction.delete, .revert] {
         expect(model.prepareSnapshot(action, for: target) == nil, "destructive snapshot actions cannot be approved")
@@ -188,6 +252,15 @@ func testSnapshotWorkflow() async throws {
     expect(writes.last == "PUT " + path + "/snapshot", "only reviewed description sent")
     expect(reads == before + 2 && model.snapshot.value.flatMap { $0 }?.description == "", "failure gets preflight and readback, not a retry")
     expect(model.prepareSnapshot(.rename("other"), for: target) == nil, "matching description on replacement does not reconcile uncertain edit")
+    storage = SnapshotFixtureReceiptStorage(file: file)
+    model = ServiceManagementModel(receiptStorage: storage) { _ in fatalError("unexpected expiry") }
+    model.connect(client, token: nil)
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.rename("other"), for: target) == nil,
+           "restored description edit remains blocked by a different snapshot identity")
     record = snapshot(8, "")
     await model.loadSnapshots(target)
     expect(model.prepareSnapshot(.rename("other"), for: target) != nil, "same identity and exact changed description reconcile uncertain edit")
@@ -199,8 +272,35 @@ func testSnapshotWorkflow() async throws {
     expectedDescription = nil
     await model.loadSnapshots(target)
     let pending = model.prepareSnapshot(.create(""), for: target)!
+    duringWrite = {
+        let ledger = try ReceiptFixtureEnvelope.payload(at: file)
+        let marker = file.appendingPathExtension("initialized")
+        expect(FileManager.default.fileExists(atPath: marker.path) && ledger.contains("snapshotCreate"),
+               "initialization evidence and reservation are already on disk before transport")
+        let restarted = ServiceManagementModel(receiptStorage: LocalServiceReceiptStorage(file: file)) { _ in
+            fatalError("unexpected expiry")
+        }
+        restarted.connect(client, token: "replacement-session")
+        await restarted.loadAccounts()
+        await restarted.select(accountID: "fixture-a", kind: .vps)
+        await restarted.open(target)
+        await restarted.loadSnapshots(target)
+        expect(restarted.snapshotReceiptNotice(for: target) == .uncertain(.receiptOutcomeUnknown) &&
+               restarted.prepareSnapshot(.create(""), for: target) == nil,
+               "recreating the model before the response preserves the provisional lock")
+    }
     await model.confirmSnapshot(pending)
+    duringWrite = nil
     expect(model.prepareSnapshot(.create(""), for: target) == nil, "second approval blocked while accepted create is unresolved with empty snapshot and recent tasks")
+    storage = SnapshotFixtureReceiptStorage(file: file)
+    model = ServiceManagementModel(receiptStorage: storage) { _ in fatalError("unexpected expiry") }
+    model.connect(PanelAPI(address: URL(string: "https://SNAPSHOT.example.test:443/other")!, transport: transport), token: "replacement-session")
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil && writes.count == 3,
+           "a recreated model blocks a new approval for the same HTTPS origin, account and VPS")
     model.close(target)
     await model.open(target)
     taskID = "9007199254740994"
@@ -217,6 +317,20 @@ func testSnapshotWorkflow() async throws {
     await model.loadSnapshots(target)
     expect(model.prepareSnapshot(.create(""), for: target) == nil, "successful task with an empty readback still blocks approval")
     taskState = "error"
+    taskWireID = "9007199254740993.1"
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil,
+           "fractional snapshot task ID cannot reconcile an exact pending task")
+    taskWireID = nil
+    storage.denyRead = true
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil, "unavailable storage never unlocks an unknown result")
+    storage.denyRead = false
+    storage.failArtifact = file
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil,
+           "an exact terminal read cannot clear the block if durable removal fails")
+    storage.failArtifact = nil
     await model.loadSnapshots(target)
     expect(exactTaskReads > 0 && model.prepareSnapshot(.create(""), for: target) != nil, "exact terminal task and fresh snapshot permit a new approval")
 
@@ -287,5 +401,54 @@ func testSnapshotWorkflow() async throws {
     record = snapshot(13, "reviewed new description")
     await model.loadSnapshots(target)
     expect(model.prepareSnapshot(.rename(""), for: target) != nil && writes.count == 5, "positive observed create result clears receipt without retrying")
+    let original = try Data(contentsOf: file)
+    let damaged = Data(#"{"version":1,"records":{},"records":{}}"#.utf8)
+    try damaged.write(to: file, options: .atomic)
+    storage = SnapshotFixtureReceiptStorage(file: file)
+    model = ServiceManagementModel(receiptStorage: storage) { _ in fatalError("unexpected expiry") }
+    model.connect(client, token: nil)
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    record = "null"
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil, "malformed journal blocks new approvals")
+    let afterMalformed = try Data(contentsOf: file)
+    expect(afterMalformed == damaged, "malformed journal is not silently overwritten")
+    try original.write(to: file, options: .atomic)
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil && writes.count == 5,
+           "restoring readable storage recovers the unresolved receipt without replay")
+
+    model.connect(anotherPanel, token: "fixture-sensitive-token")
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    await model.loadSnapshots(target)
+    writeStatus = 200
+    createReceiptID = "9007199254740993.1"
+    expectedDescription = "fixture-sensitive-description"
+    await model.confirmSnapshot(model.prepareSnapshot(.create(expectedDescription!), for: target)!)
+    expect(model.snapshotReceiptNotice(for: target) == .uncertain(.invalidResponse) &&
+           model.prepareSnapshot(.create(""), for: target) == nil, "fractional create receipt cannot establish a tracking task")
+    let journal = try ReceiptFixtureEnvelope.payload(at: file)
+    expect(!journal.contains("fixture-sensitive-token") && !journal.contains("fixture-sensitive-description"),
+           "receipt bytes contain neither token nor raw reviewed description")
+    let saved = try Data(contentsOf: file)
+    try FileManager.default.removeItem(at: file)
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil,
+           "loss of a previously opened journal must not look like a first launch")
+    model = ServiceManagementModel(receiptStorage: LocalServiceReceiptStorage(file: file)) { _ in
+        fatalError("unexpected expiry")
+    }
+    model.connect(anotherPanel, token: nil)
+    await model.loadAccounts()
+    await model.select(accountID: "fixture-a", kind: .vps)
+    await model.open(target)
+    await model.loadSnapshots(target)
+    expect(model.prepareSnapshot(.create(""), for: target) == nil && writes.count == 6,
+           "surviving marker blocks a new approval after restart with a deleted ledger")
+    try saved.write(to: file, options: .atomic)
     print("VPS snapshot management fixtures passed")
 }

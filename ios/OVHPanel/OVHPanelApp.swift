@@ -20,7 +20,7 @@ private struct PanelView: View {
     private enum Tab: Hashable { case home, services, stock, queue, monitoring }
     @AppStorage("panelHTTPSAddress") private var storedAddress = ""
     @StateObject private var privacy = NetworkPrivacy()
-    @StateObject private var model = DashboardModel()
+    @StateObject private var model = DashboardModel(receiptStorage: LocalServiceReceiptStorage.app)
     @State private var tab: Tab = .home
     @State private var editing = false
     @State private var showingSettings = false

@@ -67,7 +67,10 @@ final class DashboardModel: ObservableObject {
         let change: WatchChange
     }
     var isMutating: Bool { isChangingQueue || isChangingMonitor || isChangingWatch || management.isWriting }
-    private(set) lazy var management = ServiceManagementModel { [weak self] error in
+    private let receiptStorage: (any ServiceReceiptStorage)?
+    init(receiptStorage: (any ServiceReceiptStorage)? = nil) { self.receiptStorage = receiptStorage }
+
+    private(set) lazy var management = ServiceManagementModel(receiptStorage: receiptStorage) { [weak self] error in
         _ = self?.invalidateSession(for: error)
     }
     @Published private(set) var history = DashboardSection<[PurchaseRecord]>()

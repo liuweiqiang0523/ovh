@@ -93,6 +93,7 @@ struct ServiceManagementDetail: View {
     @EnvironmentObject private var privacy: NetworkPrivacy
     @Environment(\.scenePhase) private var scenePhase
     @State private var page: Page = .overview
+    @State private var presentingPricing = false
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
     @State private var editingAlias = false
@@ -186,6 +187,13 @@ struct ServiceManagementDetail: View {
                 .disabled(refreshDisabled)
             }
         }
+        .sheet(isPresented: $presentingPricing) { pricingPreview }
+        .onChange(of: presentingPricing) { presented in
+            if !presented { model.clearRenewalPricing(for: target) }
+        }
+        .onChange(of: model.selected) { selected in
+            if selected != target { presentingPricing = false }
+        }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
             NavigationStack {
                 Form {
@@ -227,6 +235,81 @@ struct ServiceManagementDetail: View {
             snapshotReview(reviewed)
                 .interactiveDismissDisabled()
         }
+    }
+
+    private var pricingPreview: some View {
+        NavigationStack {
+            List {
+                if model.selected == target, target.kind == .dedicated, model.summary(target) != nil {
+                    Section {
+                        fact("服务", target.name, sensitive: true)
+                        fact("账户", model.accounts.value?.first { $0.id == target.accountID }?.label ?? target.accountID)
+                        Notice(text: "仅供参考，不是账单或可下单报价；不会续费、下单或修改账单设置。")
+                    }
+                    switch model.renewalPricing {
+                    case .idle, .loading:
+                        ProgressView("正在读取价格…")
+                    case .failed(let error):
+                        Notice(text: "无法读取价格。\(error.message)")
+                        Button("重试") { Task { await model.loadRenewalPricing(target) } }
+                    case .loaded(let price):
+                        pricingQuotes(price)
+                    }
+                } else {
+                    Notice(text: "服务或账户已切换，价格预览不可用。")
+                }
+            }
+            .navigationTitle("续费价格预览")
+            .task { await model.loadRenewalPricing(target) }
+            .refreshable { await model.loadRenewalPricing(target) }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        model.clearRenewalPricing(for: target)
+                        presentingPricing = false
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func pricingQuotes(_ price: ServiceRenewalPricing) -> some View {
+        Section("续费 · 未税") {
+            if !price.planCode.isEmpty { fact("套餐代码", price.planCode, sensitive: true) }
+            switch price.renewal {
+            case .unavailable: Text("未提供续费价格。")
+            case .unreadable: Notice(text: "续费价格数据不完整或无效。")
+            case .quoted(let quote):
+                fact(quote.partial ? "部分合计（估算）" : "面板返回的合计", priceAmount(quote.amount, quote.currency))
+                fact("主服务", priceAmount(quote.base, quote.currency))
+                fact("计入的付费选项", quote.options.formatted())
+                let duration = quote.duration
+                let standardDuration = duration.range(of: #"^P[0-9]+[YMWD]$"#, options: .regularExpression) != nil
+                fact("周期（OVH duration）", duration.isEmpty ? "未提供" : duration,
+                     sensitive: !duration.isEmpty && !standardDuration)
+                fact("间隔（OVH interval）", quote.interval > 0 ? String(quote.interval) : "0（未指定）")
+                if quote.partial { Notice(text: "部分选项未被计入，不代表全部续费费用。") }
+                else { Text("仅包含面板可计入的选项，不保证覆盖全部账单项目。").font(.footnote) }
+            }
+        }
+        Section("安装费 · 公开目录参考") {
+            switch price.installation {
+            case .unavailable: Text("未提供目录安装费。")
+            case .unreadable: Notice(text: "目录安装费数据不完整或无效。")
+            case .unconfirmedZero:
+                Notice(text: "无法确认安装费。面板可能未匹配到目录价格，不能据此判断免安装费。")
+            case .quoted(let quote):
+                fact(quote.partial ? "部分安装费（未税）" : "目录安装费（未税）", priceAmount(quote.amount, quote.currency))
+                fact("目录税额", priceAmount(quote.tax, quote.currency))
+                if quote.partial { Notice(text: "部分选项未能读取，目录安装费可能不完整。") }
+                Text("目录可能来自缓存，并可能漏计未匹配的选项；不代表该服务曾支付的安装费。")
+                    .font(.footnote)
+            }
+        }
+    }
+
+    private func priceAmount(_ amount: Decimal, _ currency: String) -> String {
+        "\(amount.formatted(.number.precision(.fractionLength(2)))) \(currency)"
     }
 
     private func refreshPage() async {
@@ -454,6 +537,17 @@ struct ServiceManagementDetail: View {
             }
         } else {
             SnapshotSection(title: "操作系统", data: model.detail.os, loading: model.isLoadingDetail) { os in fact("当前镜像", os.currentOS?.name) }
+        }
+        if target.kind == .dedicated {
+            Section("价格") {
+                Button {
+                    model.clearRenewalPricing(for: target)
+                    presentingPricing = true
+                } label: {
+                    Label("续费价格预览", systemImage: "receipt")
+                }
+                .disabled(model.selected != target)
+            }
         }
         SnapshotSection(title: "账单信息", data: model.detail.billing, loading: model.isLoadingDetail) { billing in
             fact("状态", billing.status)
@@ -714,7 +808,7 @@ struct ServiceManagementDetail: View {
         }
     }
 
-    @ViewBuilder private func rescueReceipt(_ receipt: ServiceManagementModel.RescueReceipt) -> some View {
+    @ViewBuilder private func rescueReceipt(_ receipt: ServiceReceipt) -> some View {
         if let state = receipt.terminalState {
             if state == "done" {
                 Text("已核对重启任务成功及下次启动配置。未验证当前运行的系统。")
@@ -731,12 +825,12 @@ struct ServiceManagementDetail: View {
             }
         } else if receipt.responded {
             if receipt.taskID != nil {
-                Text("\(receipt.actionTitle)：已收到重启任务编号，尚未核实任务结果。")
+                Text("\(receipt.operation.title)：已收到重启任务编号，尚未核实任务结果。")
             } else {
                 Notice(text: "未收到可追踪的重启任务，重启结果未知。")
             }
         } else { Text("已开始提交救援请求，尚未取得回执。") }
-        fact("回执目标启动项", "#\(receipt.destinationBoot)")
+        if let boot = receipt.destinationBoot { fact("回执目标启动项", "#\(boot)") }
         if let taskID = receipt.taskID { fact("OVH 任务", "#\(taskID)") }
         if receipt.responded && receipt.terminalState == nil {
             actionHint("请刷新核对，不要重复提交或手动重启。若仍无法核实，请联系管理员。")

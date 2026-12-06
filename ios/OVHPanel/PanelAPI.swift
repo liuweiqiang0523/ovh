@@ -227,13 +227,15 @@ enum QueueAction: Equatable {
     }
 }
 
-enum PanelError: Error, Equatable {
-    case alreadyOrdered, rescueBootChanged
+enum PanelError: Error, Equatable, Codable {
+    case alreadyOrdered, rescueBootChanged, receiptStorageUnavailable, receiptOutcomeUnknown
     case rescueExitUnavailable, rescueExitUntrackable, rescueExitRebootFailed, rescueExitAlreadyRequested, rescueExitBootWriteFailed
     case offline, invalidResponse, redirect, invalidSession, setupRequired, badCredentials, rateLimited, http(Int)
 
     var message: String {
         switch self {
+        case .receiptStorageUnavailable: return "无法保存本机回执。请解锁设备并刷新；不要重试可能已提交的操作。"
+        case .receiptOutcomeUnknown: return "本机保存了提交记录，但未取得操作回执。"
         case .alreadyOrdered: return "任务已下单，不能恢复或改为暂停。"
         case .rescueBootChanged: return "面板未执行救援操作：启动配置已变化或无法复核。请根据最新状态重新核对。"
         case .rescueExitUnavailable: return "面板未提供救援退出 v2（HTTP 404）。不会改用旧接口，请联系管理员。"

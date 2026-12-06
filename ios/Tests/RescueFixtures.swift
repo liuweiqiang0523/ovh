@@ -92,7 +92,10 @@ func testRescueWorkflow() async {
         }
         return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
-    let model = ServiceManagementModel { _ in fatalError("fixture session should not expire") }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("receipts.json")
+    var model = ServiceManagementModel(receiptStorage: LocalServiceReceiptStorage(file: file)) { _ in fatalError("fixture session should not expire") }
     model.connect(client, token: "fixture-session")
     await model.loadAccounts()
     await model.open(target)
@@ -140,6 +143,14 @@ func testRescueWorkflow() async {
     expect(reads.contains("rescue") && reads.contains("boot-state") && reads.contains("tasks"), "read back each affected surface")
     expect(model.rescueReceipt(for: target)?.taskID == "9007199254740993", "preserve exact nested dedicated task ID")
     expect(model.prepareRescue(enter, for: target) == nil && model.prepare(.reboot) == nil, "pending rescue gates both another approval and standalone reboot")
+    model = ServiceManagementModel(receiptStorage: LocalServiceReceiptStorage(file: file)) { _ in fatalError("fixture session should not expire") }
+    model.connect(client, token: "fixture-session")
+    await model.loadAccounts()
+    await model.open(target)
+    await model.loadRescue(target)
+    expect(model.rescueReceipt(for: target)?.taskID == "9007199254740993" &&
+           model.prepareRescue(enter, for: target) == nil && model.prepare(.reboot) == nil,
+           "recreated rescue model preserves the exact pending task and both write gates")
     taskState = "done"
     taskID = "123"
     await model.loadRescue(target)
@@ -148,6 +159,13 @@ func testRescueWorkflow() async {
     await model.loadRescue(target)
     expect(model.rescueReceipt(for: target)?.terminalState == nil, "a fractional readback cannot complete rescue entry")
     taskID = "9007199254740993"
+    mail = "Admin@example.test"
+    await model.loadRescue(target)
+    expect(model.rescueReceipt(for: target)?.terminalState == nil, "restored rescue receipt still requires exact recipient")
+    let stored = try! ReceiptFixtureEnvelope.payload(at: file)
+    expect(!stored.contains("admin@example.test") && !stored.contains("fixture-session") && !stored.contains("old@example.test"),
+           "receipt bytes omit credentials and both rescue email addresses")
+    mail = "admin@example.test"
     await model.loadRescue(target)
     expect(model.rescueReceipt(for: target)?.terminalState == "done", "exact task and configured readback reconcile without claiming OS state")
     let exit = ServiceRescueAction.exit(bootID: 11)

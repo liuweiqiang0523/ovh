@@ -29,31 +29,20 @@ final class ServiceManagementModel: ObservableObject {
     struct ExitReview: Equatable {
         let current, disk: RescueExitBootCatalog.Boot
     }
-    struct RescueReceipt {
-        let approvalID: UUID
-        let actionTitle: String
-        let destinationBoot: Int64
-        let recipient: String?
-        var taskID: String?
-        var error: PanelError?
-        var responded = false
-        var terminalState: String?
-    }
     @Published private(set) var rescue = DashboardSection<ServiceRescueStatus>()
     @Published private(set) var rescueExitCatalog = DashboardSection<RescueExitBootCatalog>()
     @Published private(set) var isLoadingRescue = false
     @Published private(set) var rescuePreflightMessage: String?
     @Published private var rescueApprovalID: UUID?
     private var rescuePreflightID: UUID?
-    @Published private var rescueReceipts: [ServiceReceiptKey: RescueReceipt] = [:]
-
-    func rescueReceipt(for target: ServiceTarget) -> RescueReceipt? {
-        receiptKey(target).flatMap { rescueReceipts[$0] }
+    func rescueReceipt(for target: ServiceTarget) -> ServiceReceipt? {
+        guard let key = receiptKey(target) else { return nil }
+        return try? journal.read(key)
     }
     enum SnapshotNotice: Equatable {
-        case accepted(VPSSnapshotAction, taskID: String?)
+        case accepted(ServiceReceipt.Operation, taskID: String?)
         case changed, preflightFailed(PanelError), uncertain(PanelError)
-        case reconciled(VPSSnapshotAction, taskID: String?, state: String?)
+        case reconciled(ServiceReceipt.Operation, taskID: String?, state: String?)
     }
     struct SnapshotApproval: Identifiable {
         let id = UUID()
@@ -71,29 +60,18 @@ final class ServiceManagementModel: ObservableObject {
     @Published private var snapshotApprovalID: UUID?
     private var snapshotPreflightID: UUID?
 
-    private struct ServiceReceiptKey: Hashable {
-        let origin: PanelAddress.Origin
-        let target: ServiceTarget
-    }
-    private struct SnapshotReceipt {
-        let approval: SnapshotApproval
-        var outcome: SnapshotNotice?
-        var taskID: String? {
-            if case .accepted(_, let id) = outcome { return id }
-            return nil
-        }
-    }
-    // App-lifetime receipts survive detail, account and session changes. Scope to the
-    // API origin, not the saved entry path or the current token.
-    @Published private var snapshotReceipts: [ServiceReceiptKey: SnapshotReceipt] = [:]
+    private static let storageMessage = "无法读取或保存本机写入回执。请解锁设备并刷新；若仍无法核实，请联系管理员。"
 
-    private func receiptKey(_ target: ServiceTarget) -> ServiceReceiptKey? {
+    private func receiptKey(_ target: ServiceTarget) -> ServiceReceiptJournal.Key? {
         guard let api, let origin = PanelAddress.origin(api.address) else { return nil }
-        return ServiceReceiptKey(origin: origin, target: target)
+        return .init(origin: origin, target: target)
     }
 
     func snapshotReceiptNotice(for target: ServiceTarget) -> SnapshotNotice? {
-        receiptKey(target).flatMap { snapshotReceipts[$0]?.outcome }
+        guard let key = receiptKey(target), let receipt = try? journal.read(key) else { return nil }
+        if let error = receipt.error { return .uncertain(error) }
+        if receipt.responded { return .accepted(receipt.operation, taskID: receipt.taskID) }
+        return .uncertain(.receiptOutcomeUnknown)
     }
     struct Approval: Identifiable {
         let id = UUID()
@@ -102,6 +80,13 @@ final class ServiceManagementModel: ObservableObject {
         let action: ServiceAction
         let bootModeLabel: String?
     }
+
+    enum RenewalPricingState {
+        case idle, loading, loaded(ServiceRenewalPricing), failed(PanelError)
+    }
+
+    @Published private(set) var renewalPricing: RenewalPricingState = .idle
+    private var pricingRead = UUID()
 
     enum InterventionHistoryState {
         case idle, loading, loaded(ServiceInterventionHistory), failed(PanelError)
@@ -135,7 +120,12 @@ final class ServiceManagementModel: ObservableObject {
     @Published private var approvalID: UUID?
     private let expire: (PanelError) -> Void
 
-    init(expire: @escaping (PanelError) -> Void) { self.expire = expire }
+    private let journal: ServiceReceiptJournal
+
+    init(receiptStorage: (any ServiceReceiptStorage)? = nil, expire: @escaping (PanelError) -> Void) {
+        journal = ServiceReceiptJournal(storage: receiptStorage ?? MemoryServiceReceiptStorage())
+        self.expire = expire
+    }
 
     func connect(_ api: PanelAPI, token: String?) {
         reset()
@@ -166,6 +156,7 @@ final class ServiceManagementModel: ObservableObject {
     private func clearSelection() {
         selection = UUID()
         selected = nil
+        renewalPricing = .idle
         interventionHistory = .idle
         detail = .init()
         isLoadingDetail = false
@@ -524,8 +515,11 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     private func rescuePendingReason(_ target: ServiceTarget) -> String? {
-        guard let receipt = rescueReceipt(for: target), receipt.terminalState == nil else { return nil }
-        return "上次救援操作尚未核实。请刷新救援状态，不要重复提交或手动重启。"
+        guard let key = receiptKey(target) else { return Self.storageMessage }
+        do {
+            guard let receipt = try journal.read(key), receipt.terminalState == nil else { return nil }
+            return "上次救援操作尚未核实。请刷新救援状态，不要重复提交或手动重启。"
+        } catch { return Self.storageMessage }
     }
 
     private struct RescueReadback {
@@ -585,7 +579,7 @@ final class ServiceManagementModel: ObservableObject {
 
     private func reconcileRescue(_ target: ServiceTarget, selectionID: UUID, api: PanelAPI, token: String?) async {
         guard selection == selectionID, !Task.isCancelled, let key = receiptKey(target) else { return }
-        let receipt = rescueReceipts[key]
+        let receipt = try? journal.read(key)
         let result = await attempt {
             try await readRescue(target, api: api, token: token,
                                  validatingTaskIDs: receipt?.taskID != nil) {
@@ -595,16 +589,18 @@ final class ServiceManagementModel: ObservableObject {
         guard selection == selectionID, !Task.isCancelled, !expired(result) else { return }
         applyRescueReadback(result)
         guard case .success(let data) = result, let receipt, receipt.terminalState == nil,
-              rescueReceipts[key]?.approvalID == receipt.approvalID, let taskID = receipt.taskID else { return }
+              let taskID = receipt.taskID else { return }
         let matches = data.tasks.tasks.filter { $0.identifier == taskID }
         guard matches.count == 1, let task = matches.first, task.operation == "hardReboot", task.error == nil,
               let state = task.status, Self.dedicatedFinishedStates.contains(state) else { return }
         if state == "done" {
             guard data.status.currentBoot == receipt.destinationBoot,
-                  receipt.recipient.map({ data.status.rescueConfigured && Self.exact($0, data.status.rescueMail) })
-                    ?? (data.boot.bootType == "harddisk") else { return }
+                  receipt.operation == .rescueEnter
+                    ? (data.status.rescueConfigured && receipt.proof?.matches([data.status.rescueMail]) == true)
+                    : data.boot.bootType == "harddisk" else { return }
         }
-        rescueReceipts[key]?.terminalState = state
+        do { try journal.finish(key, id: receipt.id) { $0?.terminalState = state } }
+        catch { rescuePreflightMessage = Self.storageMessage }
     }
 
     func rescueBlocker(for target: ServiceTarget) -> String? {
@@ -709,10 +705,16 @@ final class ServiceManagementModel: ObservableObject {
             return
         }
         rescuePreflightID = nil
-        let recipient: String?
-        if case .enter(_, let email) = approval.action { recipient = email } else { recipient = nil }
-        rescueReceipts[key] = RescueReceipt(approvalID: approval.id, actionTitle: approval.action.title,
-                                           destinationBoot: approval.destinationBoot, recipient: recipient)
+        var receipt = ServiceReceipt(id: approval.id, operation: .rescueExit, destinationBoot: approval.destinationBoot)
+        if case .enter(_, let email) = approval.action {
+            receipt = ServiceReceipt(id: approval.id, operation: .rescueEnter,
+                                     destinationBoot: approval.destinationBoot, proof: ReceiptProof([email]))
+        }
+        do { try journal.reserve(receipt, for: key) }
+        catch {
+            rescuePreflightMessage = "未提交。" + (rescuePendingReason(target) ?? Self.storageMessage)
+            return
+        }
         rescue = .init()
         rescueExitCatalog = .init()
         detail.boot = .init()
@@ -722,21 +724,21 @@ final class ServiceManagementModel: ObservableObject {
             try await api.applyRescue(approval.action, to: target, expectedBoot: approval.status.currentBoot,
                                       destinationBoot: approval.destinationBoot, token: token)
         }
-        if rescueReceipts[key]?.approvalID == approval.id {
+        let saved = (try? journal.finish(key, id: approval.id) { record in
             switch result {
-            case .failure(.rescueBootChanged):
-                rescueReceipts.removeValue(forKey: key)
+            case .failure(.rescueBootChanged): record = nil
             case .success(let taskID):
-                rescueReceipts[key]?.responded = true
-                rescueReceipts[key]?.taskID = taskID
+                record?.responded = true
+                record?.taskID = taskID
             case .failure(let error):
-                rescueReceipts[key]?.responded = true
-                rescueReceipts[key]?.error = error
+                record?.responded = true
+                record?.error = error
             }
-        }
+        }) == true
         guard session == generation, !expired(result), selection == id, !Task.isCancelled else { return }
+        if !saved { rescuePreflightMessage = Self.storageMessage }
         if case .failure(.rateLimited) = result { return }
-        if case .failure(.rescueBootChanged) = result { rescuePreflightMessage = PanelError.rescueBootChanged.message }
+        if saved, case .failure(.rescueBootChanged) = result { rescuePreflightMessage = PanelError.rescueBootChanged.message }
         await reconcileRescue(target, selectionID: id, api: api, token: token)
     }
 
@@ -755,7 +757,7 @@ final class ServiceManagementModel: ObservableObject {
 
     private func readSnapshotAndReconcile(_ target: ServiceTarget, selectionID: UUID, api: PanelAPI, token: String?) async {
         guard selection == selectionID, !Task.isCancelled, let key = receiptKey(target) else { return }
-        let receipt = snapshotReceipts[key]
+        let receipt = try? journal.read(key)
         var terminalState: String?
         if let taskID = receipt?.taskID {
             let result = await attempt { try await api.vpsSnapshotCreateTask(target, id: taskID, token: token) }
@@ -769,20 +771,18 @@ final class ServiceManagementModel: ObservableObject {
         let result = await attempt { try await api.vpsSnapshot(target, token: token) }
         guard selection == selectionID, !Task.isCancelled, !expired(result) else { return }
         snapshot.apply(result)
-        guard let receipt, receipt.outcome != nil, snapshotReceipts[key]?.approval.id == receipt.approval.id,
-              case .success(let current) = result else { return }
+        guard let receipt, receipt.responded, case .success(let current) = result else { return }
         let observed: Bool
-        switch receipt.approval.action {
-        case .create(let description):
-            // The write preflight proved the slot empty. A nonempty matching description
-            // is positive evidence of the requested result, not proof of who created it.
-            observed = !description.isEmpty && current.map { Self.exact($0.description ?? "", description) } == true
-        case .rename(let description):
+        switch receipt.operation {
+        case .snapshotCreate:
+            // The reviewed slot was empty. Matching a nonempty description is positive
+            // evidence of the result, not proof of who created it.
+            observed = current.map { receipt.proof?.matches([$0.description ?? ""]) == true } ?? false
+        case .snapshotRename:
             observed = current.map {
-                $0.id == receipt.approval.snapshot?.id && $0.creationDate == receipt.approval.snapshot?.creationDate &&
-                Self.exact($0.description ?? "", description)
-            } == true
-        case .delete, .revert: observed = false
+                receipt.proof?.matches([$0.id, $0.creationDate, $0.description ?? ""]) == true
+            } ?? false
+        case .rescueEnter, .rescueExit: return
         }
         // A successful create task with an empty readback can still be propagating.
         // For a known task, do not override a pending or unreadable state with a guess.
@@ -791,8 +791,37 @@ final class ServiceManagementModel: ObservableObject {
         } else {
             guard observed else { return }
         }
-        snapshotReceipts[key] = nil
-        snapshotNotice = .reconciled(receipt.approval.action, taskID: receipt.taskID, state: terminalState)
+        do {
+            guard try journal.finish(key, id: receipt.id, { $0 = nil }) else { return }
+            snapshotNotice = .reconciled(receipt.operation, taskID: receipt.taskID, state: terminalState)
+        } catch { snapshotNotice = .uncertain(.receiptStorageUnavailable) }
+    }
+
+    func clearRenewalPricing(for target: ServiceTarget) {
+        guard target.kind == .dedicated, selected == target else { return }
+        pricingRead = UUID()
+        renewalPricing = .idle
+    }
+
+    func loadRenewalPricing(_ target: ServiceTarget) async {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil,
+              !Task.isCancelled, let api else { return }
+        if case .loading = renewalPricing { return }
+        let id = selection
+        let request = pricingRead
+        renewalPricing = .loading
+        let result = await attempt { try await api.serviceRenewalPricing(target, token: token) }
+        // A dismissed page or stale selection cannot publish a quote or expire a session.
+        guard selection == id, pricingRead == request else { return }
+        if Task.isCancelled {
+            renewalPricing = .idle
+            return
+        }
+        guard !expired(result) else { return }
+        switch result {
+        case .success(let pricing): renewalPricing = .loaded(pricing)
+        case .failure(let error): renewalPricing = .failed(error)
+        }
     }
 
     func clearInterventions(for target: ServiceTarget) {
@@ -837,9 +866,12 @@ final class ServiceManagementModel: ObservableObject {
         guard target.kind == .vps, selected == target else { return "请重新选择 VPS。" }
         if let reason = commonUnavailableReason() { return reason }
         if isLoadingSnapshot { return "正在读取快照。" }
-        if let key = receiptKey(target), snapshotReceipts[key] != nil {
-            return "上次快照写入尚未核实。请刷新核对任务或快照结果；不要重试提交。"
-        }
+        guard let key = receiptKey(target) else { return Self.storageMessage }
+        do {
+            if try journal.read(key) != nil {
+                return "上次快照写入尚未核实。请刷新核对任务或快照结果；不要重试提交。"
+            }
+        } catch { return Self.storageMessage }
         if snapshot.error != nil || snapshot.value == nil { return "无法确认快照状态，请刷新。" }
         if summary(target)?.lockStatus?.hasPrefix("locked") == true { return "VPS 已被 OVH 锁定。" }
         return nil
@@ -902,10 +934,24 @@ final class ServiceManagementModel: ObservableObject {
             guard current == approval.snapshot else { snapshotNotice = .changed; return }
         }
         snapshotPreflightID = nil
-        snapshotReceipts[key] = SnapshotReceipt(approval: approval)
-        snapshot = .init()
+        let receipt: ServiceReceipt
         let createsSnapshot: Bool
-        if case .create = approval.action { createsSnapshot = true } else { createsSnapshot = false }
+        switch approval.action {
+        case .create(let description):
+            createsSnapshot = true
+            receipt = ServiceReceipt(id: approval.id, operation: .snapshotCreate,
+                                     proof: description.isEmpty ? nil : ReceiptProof([description]))
+        case .rename(let description):
+            guard let previous = approval.snapshot else { return }
+            createsSnapshot = false
+            receipt = ServiceReceipt(id: approval.id, operation: .snapshotRename,
+                                     proof: ReceiptProof([previous.id, previous.creationDate, description]))
+        case .delete, .revert: return
+        }
+        do { try journal.reserve(receipt, for: key) }
+        catch ReceiptStorageError.pending { return }
+        catch { snapshotNotice = .preflightFailed(.receiptStorageUnavailable); return }
+        snapshot = .init()
         if createsSnapshot {
             detail.tasks = .init()
             managementReady = false
@@ -914,16 +960,24 @@ final class ServiceManagementModel: ObservableObject {
         let outcome: SnapshotNotice
         switch result {
         case .success(let taskID):
-            if createsSnapshot { outcome = .accepted(approval.action, taskID: taskID) }
-            else { outcome = .reconciled(approval.action, taskID: nil, state: nil) } // synchronous PUT acknowledgment
+            if createsSnapshot { outcome = .accepted(receipt.operation, taskID: taskID) }
+            else { outcome = .reconciled(receipt.operation, taskID: nil, state: nil) } // synchronous PUT acknowledgment
         case .failure(let error): outcome = .uncertain(error)
         }
-        if snapshotReceipts[key]?.approval.id == approval.id {
-            if case .reconciled = outcome { snapshotReceipts[key] = nil }
-            else { snapshotReceipts[key]?.outcome = outcome }
-        }
+        let saved = (try? journal.finish(key, id: receipt.id) { record in
+            switch result {
+            case .success(let taskID):
+                if createsSnapshot {
+                    record?.responded = true
+                    record?.taskID = taskID
+                } else { record = nil }
+            case .failure(let error):
+                record?.responded = true
+                record?.error = error
+            }
+        }) == true
         guard session == generation, !expired(result), selection == id else { return }
-        snapshotNotice = outcome
+        snapshotNotice = saved ? outcome : .uncertain(.receiptStorageUnavailable)
         // A failed response may follow an accepted write; never replay it.
         guard !Task.isCancelled else { return }
         if case .failure(.rateLimited) = result { return }

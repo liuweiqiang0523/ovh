@@ -33,6 +33,64 @@ struct ServiceBilling: Decodable {
     let renewalType, terminationScheduled, terminationStateUnknown: Bool?
 }
 
+struct ServiceRenewalPricing: Decodable {
+    enum Quote<Value> {
+        case unavailable, unreadable, quoted(Value)
+    }
+
+    struct Renewal: Decodable {
+        let amount, base: Decimal
+        let currency, duration: String
+        let interval: Int64
+        let options: Int
+        let partial: Bool
+    }
+
+    struct Installation: Decodable {
+        let amount, tax: Decimal
+        let currency: String
+        let partial: Bool
+    }
+
+    enum InstallationQuote {
+        case unavailable, unreadable, unconfirmedZero, quoted(Installation)
+    }
+
+    let planCode: String
+    let renewal: Quote<Renewal>
+    let installation: InstallationQuote
+
+    private enum Key: CodingKey { case planCode, renewal, installation }
+    private enum SetupKey: CodingKey { case ok, amount, tax, currency, partial }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        planCode = try fields.decode(String.self, forKey: .planCode)
+        if !fields.contains(.renewal) { renewal = .unavailable }
+        else if let quote = try? fields.decode(Renewal.self, forKey: .renewal),
+                !quote.amount.isNaN, !quote.base.isNaN, Self.validCurrency(quote.currency),
+                quote.interval >= 0, quote.options >= 0 {
+            renewal = .quoted(quote)
+        } else { renewal = .unreadable }
+
+        if !fields.contains(.installation) { installation = .unavailable }
+        else if let setup = try? fields.nestedContainer(keyedBy: SetupKey.self, forKey: .installation),
+                let ok = try? setup.decode(Bool.self, forKey: .ok) {
+            if !ok && ![SetupKey.amount, .tax, .currency, .partial].contains(where: { setup.contains($0) }) {
+                installation = .unavailable // Upstream reason is not safe to display.
+            } else if ok, let quote = try? fields.decode(Installation.self, forKey: .installation),
+                      !quote.amount.isNaN, !quote.tax.isNaN, Self.validCurrency(quote.currency) {
+                // The legacy handler returns zeroes even when no installation price row matched.
+                installation = quote.amount == 0 && quote.tax == 0 ? .unconfirmedZero : .quoted(quote)
+            } else { installation = .unreadable }
+        } else { installation = .unreadable }
+    }
+
+    private static func validCurrency(_ code: String) -> Bool {
+        code.utf8.count == 3 && code.utf8.allSatisfy { (65...90).contains($0) }
+    }
+}
+
 struct ServiceHardware: Decodable {
     struct Quantity: Decodable {
         let value: Double?
@@ -473,7 +531,15 @@ extension PanelAPI {
         switch action {
         case .create(let description):
             response = try await send(path, token: token, method: "POST",
-                body: encoder.encode(DescriptionBody(description: description.isEmpty ? nil : description)), query: query)
+                body: encoder.encode(DescriptionBody(description: description.isEmpty ? nil : description)), query: query,
+                inspect: { _, data in
+                    let fields = try Self.rescueJSONFields(data)
+                    let top = fields["taskId"]
+                    let nested = (fields["task"] as? [String: Any])?["id"]
+                    let ids = [top, nested].compactMap { $0 }.filter { !($0 is NSNull) }
+                    let exact = ids.compactMap(Self.snapshotTaskID)
+                    guard exact.count == ids.count, Set(exact).count <= 1 else { throw PanelError.invalidResponse }
+                })
         case .rename(let description):
             response = try await send(path, token: token, method: "PUT",
                 body: encoder.encode(DescriptionBody(description: description)), query: query)
@@ -505,11 +571,20 @@ extension PanelAPI {
         guard target.kind == .vps, let number = Int64(id), number > 0, String(number) == id else {
             throw PanelError.invalidResponse
         }
-        let result: TaskEnvelope = try await serviceRead(target, "tasks/\(id)", token: token)
-        guard result.task.identifier == id, result.task.operation == "createSnapshot" else {
+        let result: ServiceEnvelope<TaskEnvelope> = try await send(servicePath(target, "tasks/\(id)"),
+            token: token, query: scope(target.accountID), inspect: { _, data in
+                let fields = try Self.rescueJSONFields(data)
+                guard let task = fields["task"] as? [String: Any] else { throw PanelError.invalidResponse }
+                let ids = [task["taskId"], task["id"]].compactMap { $0 }
+                guard !ids.isEmpty, ids.allSatisfy({ Self.snapshotTaskID($0) == id }) else {
+                    throw PanelError.invalidResponse
+                }
+            })
+        guard result.value.task.identifier == id, result.value.task.operation == "createSnapshot",
+              result.value.task.error == nil else {
             throw PanelError.invalidResponse
         }
-        return result.task
+        return result.value.task
     }
 
     func vpsAutomatedBackup(_ target: ServiceTarget, token: String?) async throws -> VPSAutomatedBackup? {
@@ -759,6 +834,14 @@ extension PanelAPI {
         return value
     }
 
+    private static func snapshotTaskID(_ field: Any) -> String? {
+        if let text = field as? String {
+            guard let id = Int64(text), id > 0, String(id) == text else { return nil }
+            return text
+        }
+        return rescuePositiveInteger(field).map(String.init)
+    }
+
     func serviceMonitoring(_ target: ServiceTarget, token: String?) async throws -> Bool {
         let result: MonitoringEnvelope = try await serviceRead(target, "monitoring", token: token)
         return result.monitoring
@@ -766,6 +849,11 @@ extension PanelAPI {
     func serviceOS(_ target: ServiceTarget, token: String?) async throws -> ServiceOS {
         try await serviceRead(target, "current-os", token: token)
     }
+    func serviceRenewalPricing(_ target: ServiceTarget, token: String?) async throws -> ServiceRenewalPricing {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        return try await serviceRead(target, "pricing", token: token)
+    }
+
     func serviceInterventions(_ target: ServiceTarget, token: String?) async throws -> ServiceInterventionHistory {
         guard target.kind == .dedicated else { throw PanelError.invalidResponse }
         return try await serviceRead(target, "interventions", token: token)
