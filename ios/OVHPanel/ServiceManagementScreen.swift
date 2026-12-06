@@ -1,7 +1,5 @@
 import SwiftUI
 
-enum ManagementRoute: Hashable { case services }
-
 @MainActor
 struct ServiceManagementScreen: View {
     @ObservedObject var model: ServiceManagementModel
@@ -91,6 +89,7 @@ struct ServiceManagementDetail: View {
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
     @State private var editingAlias = false
+    @State private var aliasApproval: ServiceManagementModel.Approval?
 
     var body: some View {
         List {
@@ -100,6 +99,9 @@ struct ServiceManagementDetail: View {
                     fact("账户", model.accounts.value?.first { $0.id == target.accountID }?.label)
                     if row.error != nil { Notice(text: "列表未能读取该服务的完整信息。") }
                     if model.services.error != nil { Notice(text: "服务列表未刷新，显示上次结果。") }
+                }
+                management(row)
+                Section {
                     Picker("详情", selection: $page) {
                         ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
@@ -122,40 +124,35 @@ struct ServiceManagementDetail: View {
                 Button { Task { await model.refresh(target) } } label: {
                     Label("刷新服务详情", systemImage: "arrow.clockwise")
                 }
-                .disabled(model.isLoadingDetail || model.isLoadingList || model.isWriting)
+                .disabled(model.isLoadingManagement || model.isLoadingList || model.isWriting)
             }
         }
-        .alert("编辑面板别名", isPresented: $editingAlias) {
-            TextField("别名", text: $aliasDraft)
-            Button("取消", role: .cancel) {}
-            Button("查看变更") {
-                // Present the confirmation after the editor has closed.
-                let requested = aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                Task { @MainActor in
-                    await Task.yield()
-                    guard model.selected == target, scenePhase == .active else { return }
-                    approval = model.prepare(.alias(requested))
-                }
-            }.disabled(!model.allows(.alias(aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines))))
-        } message: { Text("留空可清除别名。最多 64 个字符，不会修改主机名。") }
-        .sheet(item: $approval) { reviewed in
+        .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
             NavigationStack {
                 Form {
-                    Section("操作对象") {
-                        fact("账户", reviewed.accountLabel)
-                        fact("服务类型", reviewed.target.kind.title)
-                        fact("服务", reviewed.target.name)
-                    }
                     Section {
-                        Text(reviewed.action.effect)
-                        Button("确认：\(reviewed.action.title)") {
-                            approval = nil
-                            Task { await model.confirm(reviewed) }
-                        }
-                        .panelPrimaryAction()
-                        .disabled(!model.allows(reviewed.action))
+                        TextField("别名", text: $aliasDraft).disabled(aliasApproval != nil)
+                        Text("留空可清除别名。最多 64 个字符，不会修改主机名。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let reviewed = aliasApproval {
+                        confirmation(reviewed, fromAlias: true)
+                    } else {
+                        let action = ServiceAction.alias(aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                        Button("查看变更") { aliasApproval = model.prepare(action) }
+                            .disabled(model.selected != target || scenePhase != .active || !model.allows(action))
+                        if let reason = model.unavailableReason(action) { actionHint(reason) }
                     }
                 }
+                .navigationTitle("编辑面板别名")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { editingAlias = false } }
+                }
+            }
+        }
+        .sheet(item: $approval) { reviewed in
+            NavigationStack {
+                Form { confirmation(reviewed, fromAlias: false) }
                 .navigationTitle(reviewed.action.title)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消", action: dismissApproval) }
@@ -168,6 +165,35 @@ struct ServiceManagementDetail: View {
     private func dismissApproval() {
         if let approval { model.cancel(approval) }
         approval = nil
+        cancelAliasApproval()
+    }
+
+    private func cancelAliasApproval() {
+        if let aliasApproval { model.cancel(aliasApproval) }
+        aliasApproval = nil
+    }
+
+    @ViewBuilder private func confirmation(_ reviewed: ServiceManagementModel.Approval, fromAlias: Bool) -> some View {
+        Section("操作对象") {
+            fact("账户", reviewed.accountLabel)
+            fact("服务类型", reviewed.target.kind.title)
+            fact("服务", reviewed.target.name)
+            if let label = reviewed.bootModeLabel { fact("下次启动项", label) }
+        }
+        Section {
+            Text(reviewed.action.effect)
+            if !model.canConfirm(reviewed) { actionHint("此确认已失效，请关闭后重新查看操作。") }
+            Button("确认：\(reviewed.action.title)") {
+                guard scenePhase == .active, model.canConfirm(reviewed) else { return }
+                if fromAlias {
+                    aliasApproval = nil
+                    editingAlias = false
+                } else { approval = nil }
+                Task { await model.confirm(reviewed) }
+            }
+            .panelPrimaryAction()
+            .disabled(scenePhase != .active || !model.canConfirm(reviewed))
+        }
     }
 
     @ViewBuilder private func overview(_ row: ManagedService) -> some View {
@@ -268,46 +294,78 @@ struct ServiceManagementDetail: View {
         }
     }
 
-    @ViewBuilder private func operations(_ row: ManagedService) -> some View {
+    @ViewBuilder private func management(_ row: ManagedService) -> some View {
         Section("管理操作") {
-            if model.isWriting { ProgressView("正在提交并读取服务状态…") }
+            if model.isWriting { ProgressView("正在提交并核对服务状态…") }
             if let notice = model.notice {
                 switch notice {
-                case .accepted: Text("面板已受理请求。请以读取到的服务状态和任务记录为准。")
-                case .uncertain(let error): Notice(text: "未能确认结果。请先核对状态，不要重复提交。\(error.message)")
+                case .accepted(let action, let taskID):
+                    if action.isPowerAction {
+                        Text("\(action.title)请求已受理，不代表完成。请在「操作」中核对任务。")
+                        if let taskID { fact("OVH 任务", "#\(taskID)") }
+                    } else if case .bootMode = action {
+                        Text("已受理下次启动项变更。不会自动重启。请在「操作」中核对启动状态。")
+                    } else {
+                        Text("\(action.title)请求已受理。请核对刷新后的状态。")
+                    }
+                case .uncertain(let error):
+                    Notice(text: "未能确认结果。\(writeAdvice(error))")
                 }
             }
             fact("OVH 状态", row.state)
+            if let reason = model.commonUnavailableReason() { actionHint(reason) }
+            else if model.isLoadingManagement { ProgressView("正在读取管理状态…") }
             if target.kind == .vps {
-                fact("启动模式", row.netbootMode)
                 fact("锁定状态", row.lockStatus)
                 actionButton(.start)
                 actionButton(.stop)
             }
             actionButton(.reboot)
-            Text("只有服务状态允许操作时才可提交。电源操作可能中断服务。")
-                .font(.footnote).foregroundStyle(.secondary)
+            if target.kind == .dedicated {
+                if let enabled = model.detail.monitoring.value { actionButton(.monitoring(!enabled)) }
+                else if model.managementReady || model.detail.monitoring.error != nil {
+                    actionHint("无法读取 OVH 监控状态，请刷新后再试。")
+                }
+            }
             if !hidden {
                 Button("编辑面板别名…") {
                     aliasDraft = model.aliases.value?[target.name] ?? ""
                     editingAlias = true
                 }
-                .disabled(model.aliases.value == nil || model.aliases.error != nil || model.isWriting || model.isLoadingList || model.isLoadingDetail)
+                .disabled(model.selected != target || model.aliasUnavailableReason() != nil)
+                if model.commonUnavailableReason() == nil, let reason = model.aliasUnavailableReason() { actionHint(reason) }
             }
         }
+    }
+
+    @ViewBuilder private func operations(_ row: ManagedService) -> some View {
         if target.kind == .dedicated {
-            SnapshotSection(title: "电源与启动状态", data: model.detail.boot, loading: model.isLoadingDetail) { boot in
+            SnapshotSection(title: "电源与启动状态", data: model.detail.boot, loading: model.isLoadingManagement) { boot in
                 fact("电源状态", boot.powerState)
                 fact("配置的启动模式", boot.bootType)
                 fact("启动配置生效状态", boot.effect)
                 fact("最近重启任务状态", boot.reboot?.status)
             }
-            SnapshotSection(title: "OVH 监控", data: model.detail.monitoring, loading: model.isLoadingDetail) { enabled in
-                fact("状态", enabled ? "开启" : "关闭")
-                actionButton(.monitoring(!enabled))
+            Section("下次启动项") {
+                Button("读取可选启动项") { Task { await model.loadBootModes(target) } }
+                    .disabled(model.selected != target || !model.managementReady || model.isLoadingManagement ||
+                              model.isLoadingBootModes || model.commonUnavailableReason() != nil)
+                Text("更改只影响下次启动。不会自动执行重启或启动救援流程。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if model.isLoadingBootModes { ProgressView("正在读取启动项…") }
+                if let error = model.detail.bootModes.error { Notice(text: error.message) }
+                if let modes = model.detail.bootModes.value {
+                    if modes.bootModes.isEmpty { Text("未返回可选启动项。") }
+                    ForEach(modes.bootModes) { mode in
+                        LabeledContent(mode.title, value: mode.active ? "已配置" : (mode.description ?? ""))
+                        if !mode.active { actionButton(.bootMode(mode.id), title: "设为下次启动项 #\(mode.id)…") }
+                    }
+                }
             }
+        } else {
+            Section("启动状态") { fact("启动模式", row.netbootMode) }
         }
-        SnapshotSection(title: "最近任务", data: model.detail.tasks, loading: model.isLoadingDetail) { data in
+        SnapshotSection(title: "最近任务", data: model.detail.tasks, loading: model.isLoadingManagement) { data in
             if let failed = data.failed, failed > 0 { Notice(text: "\(failed) 条任务详情读取失败。") }
             if data.tasks.isEmpty { Text("未返回任务记录。") }
             ForEach(Array(data.tasks.reversed().enumerated()), id: \.offset) { _, task in
@@ -320,12 +378,27 @@ struct ServiceManagementDetail: View {
         }
     }
 
-    private func actionButton(_ action: ServiceAction) -> some View {
-        Button("\(action.title)…") {
+    @ViewBuilder private func actionButton(_ action: ServiceAction, title: String? = nil) -> some View {
+        Button(title ?? "\(action.title)…") {
             guard model.selected == target, scenePhase == .active else { return }
             approval = model.prepare(action)
         }
-        .disabled(model.selected != target || !model.allows(action))
+        .disabled(model.selected != target || scenePhase != .active || !model.allows(action))
+        if model.commonUnavailableReason() == nil, !model.isLoadingManagement,
+           let reason = model.unavailableReason(action) { actionHint(reason) }
+    }
+
+    private func writeAdvice(_ error: PanelError) -> String {
+        switch error {
+        case .http(403): return "请求被拒绝（HTTP 403）。请检查面板和该 OVH 账户的权限，核对状态后再操作。"
+        case .http(409): return "请求冲突（HTTP 409）。请核对最近任务，待其结束后刷新。"
+        case .rateLimited: return "请求过于频繁。请稍后手动刷新并核对状态，不要重复提交。"
+        default: return "请先刷新并核对状态，不要重复提交。\(error.message)"
+        }
+    }
+
+    private func actionHint(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(.secondary)
     }
 
     private func fact(_ label: String, _ value: String?, sensitive: Bool = false) -> some View {

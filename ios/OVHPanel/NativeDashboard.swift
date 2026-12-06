@@ -63,13 +63,10 @@ struct HomeScreen: View {
                 }
             case .ready:
                 Section {
-                    NavigationLink(value: ManagementRoute.services) {
-                        Label("服务器管理", systemImage: "server.rack")
-                    }
                     shortcut("库存", icon: "shippingbox", value: summary(model.catalog) { "\($0.servers.count) 种机型" }, action: stock)
                     shortcut("队列", icon: "list.bullet.rectangle", value: summary(model.queue) { "\($0.count) 项任务" }, action: queue)
                     shortcut("监控", icon: "waveform.path", value: summary(model.monitor) { $0.running ? "运行中" : "已停止" }, action: monitoring)
-                } header: { Text("概况") } footer: { Text("任务和监控在服务端运行，关闭 App 不会停止它们。") }
+                } header: { Text("运行概况") } footer: { Text("任务和监控在服务端运行，关闭 App 不会停止它们。已购独服和 VPS 请在「服务器」管理。") }
             }
         }
         .navigationTitle("首页")

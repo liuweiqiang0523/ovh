@@ -17,28 +17,42 @@ struct OVHPanelApp: App {
 
 @MainActor
 private struct PanelView: View {
-    private enum Tab: Hashable { case home, stock, queue, monitoring, settings }
+    private enum Tab: Hashable { case home, services, stock, queue, monitoring }
     @AppStorage("panelHTTPSAddress") private var storedAddress = ""
     @StateObject private var model = DashboardModel()
     @State private var tab: Tab = .home
     @State private var editing = false
+    @State private var showingSettings = false
     @State private var signingOut = false
     private var address: URL? { PanelAddress.parse(storedAddress) }
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                HomeScreen(model: model, address: address, settings: { tab = .settings },
+                HomeScreen(model: model, address: address, settings: { showingSettings = true },
                            stock: { tab = .stock }, queue: { tab = .queue }, monitoring: { tab = .monitoring })
-                    .navigationDestination(for: ManagementRoute.self) { _ in
-                        ServiceManagementScreen(model: model.management).id(model.sessionID)
-                    }
-                    .navigationDestination(for: ServiceTarget.self) { target in
-                        ServiceManagementDetail(model: model.management, target: target).id(model.sessionID)
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button { showingSettings = true } label: { Label("设置", systemImage: "gearshape") }
+                        }
                     }
             }
             .id(model.sessionID)
             .tabItem { Label("首页", systemImage: "house") }.tag(Tab.home)
+            NavigationStack {
+                Group {
+                    if model.signedIn && model.access == .ready {
+                        ServiceManagementScreen(model: model.management)
+                    } else {
+                        List { AccessRow(goHome: { tab = .home }) }.navigationTitle("服务器管理")
+                    }
+                }
+                .navigationDestination(for: ServiceTarget.self) { target in
+                    ServiceManagementDetail(model: model.management, target: target)
+                }
+            }
+            .id(model.sessionID)
+            .tabItem { Label("服务器", systemImage: "server.rack") }.tag(Tab.services)
             NavigationStack {
                 StockScreen(model: model, goHome: { tab = .home })
                     .navigationDestination(for: StockRoute.self) { StockDetail(model: model, planCode: $0.planCode) }
@@ -57,21 +71,29 @@ private struct PanelView: View {
             }
             .id(model.sessionID)
             .tabItem { Label("监控", systemImage: "waveform.path") }.tag(Tab.monitoring)
-            NavigationStack { settingsScreen }
-                .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
         .tint(Color(red: 0.28, green: 0.35, blue: 0.85))
         .task(id: address) {
             if let address { await model.connect(PanelAPI(address: address)) }
             else { model.disconnect() }
         }
-        .sheet(isPresented: $editing) {
-            AddressEditor(initialValue: storedAddress) { url in
-                if url != address {
-                    model.disconnect()
-                    storedAddress = url.absoluteString
+        .sheet(isPresented: $showingSettings, onDismiss: { editing = false }) {
+            NavigationStack {
+                settingsScreen.toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") { showingSettings = false }
+                    }
                 }
-                tab = .home
+            }
+            .sheet(isPresented: $editing) {
+                AddressEditor(initialValue: storedAddress) { url in
+                    if url != address {
+                        model.disconnect()
+                        storedAddress = url.absoluteString
+                        tab = .home
+                        showingSettings = false
+                    }
+                }
             }
         }
     }
@@ -104,7 +126,7 @@ private struct PanelView: View {
         }
         .navigationTitle("设置")
         .confirmationDialog("退出原生会话？", isPresented: $signingOut, titleVisibility: .visible) {
-            Button("退出", role: .destructive) { model.signOut(); tab = .home }
+            Button("退出", role: .destructive) { model.signOut(); tab = .home; showingSettings = false }
             Button("取消", role: .cancel) {}
         }
     }

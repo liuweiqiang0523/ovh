@@ -8,6 +8,9 @@ func testServiceFixtures() async throws {
     var vpsState = "running"
     var vpsTaskPending = false
     var vpsTaskUnreadable = false
+    var dedicatedTaskUnreadable = false
+    var dedicatedPower = "poweron"
+    var bootID = 1
     var savedAlias = "Lab example"
     var invalidList = false
     var revoked = false
@@ -42,7 +45,7 @@ func testServiceFixtures() async throws {
              ("POST", "/api/vps-control/vps.fixture.test/start"):
             writes.append(req)
             expect(account == "fixture-a" && req.httpBody == nil, "scoped bodyless power request")
-            body = #"{"success":true}"#
+            body = path.contains("vps-control") ? #"{"success":true,"task":{"id":987}}"# : #"{"success":true,"taskId":9007199254740993}"#
         case ("PUT", "/api/server-control/ns.fixture.test/monitoring"):
             writes.append(req)
             let json = try JSONSerialization.jsonObject(with: req.httpBody!) as? [String: Bool]
@@ -58,8 +61,16 @@ func testServiceFixtures() async throws {
             body = #"{"success":true,"serviceInfo":{"status":"ok","expiration":"2030-01-01","renewalType":null}}"#
         case ("GET", _) where path.hasSuffix("/hardware"):
             body = #"{"success":true,"hardware":{"processorName":"Fixture CPU","memorySize":{},"diskGroups":[{"numberOfDisks":2,"diskType":"SSD","diskSize":{"value":960,"unit":"GB"}}]}}"#
+        case ("GET", _) where path.hasSuffix("/boot-mode"):
+            body = #"{"success":true,"currentBootId":\#(bootID),"bootModes":[{"id":1,"bootType":"harddisk","active":\#(bootID == 1)},{"id":2,"bootType":"network","description":"Fixture PXE","active":\#(bootID == 2)},{"id":3,"bootType":"unknown","active":false,"error":"unavailable"}],"failed":1}"#
+        case ("PUT", "/api/server-control/ns.fixture.test/boot-mode"):
+            writes.append(req)
+            let json = try JSONSerialization.jsonObject(with: req.httpBody!) as? [String: Int]
+            expect(account == "fixture-a" && json == ["bootId": 2], "boot mode uses the exact scoped bootId payload")
+            bootID = 2
+            body = #"{"success":true,"bootId":2}"#
         case ("GET", _) where path.hasSuffix("/boot-state"):
-            body = #"{"success":true,"powerState":"poweron","bootType":"harddisk","effect":"effective"}"#
+            body = #"{"success":true,"bootId":\#(bootID),"powerState":"\#(dedicatedPower)","bootType":"harddisk","effect":"active"}"#
         case ("GET", _) where path.hasSuffix("/monitoring"):
             body = writes.contains { $0.url?.path.hasSuffix("/monitoring") == true } ? #"{"success":true,"monitoring":false}"# : #"{"success":true,"monitoring":true}"#
         case ("GET", _) where path.hasSuffix("/network-specs"):
@@ -73,6 +84,10 @@ func testServiceFixtures() async throws {
         case ("GET", _) where path.hasSuffix("/current-os"):
             body = #"{"success":true,"currentOS":null}"#
         case ("GET", _) where path.hasSuffix("/tasks"):
+            if path.contains("server-control") && dedicatedTaskUnreadable {
+                body = #"{"success":true,"tasks":[{"taskId":44,"status":"unknown","error":"unavailable"}],"failed":1}"#
+                break
+            }
             if path.contains("vps-control") && vpsTaskUnreadable {
                 body = #"{"success":true,"tasks":[{"id":987,"error":"fetch failed"}]}"#
                 break
@@ -95,6 +110,27 @@ func testServiceFixtures() async throws {
     expect(model.detail.interfaces.value?.failedCount == 1, "partial NIC data")
     expect(model.detail.tasks.value?.tasks.first?.identifier == "9007199254740993", "exact task ID")
     expect(model.displayName(model.services.value!.first!) == "Lab example", "scoped aliases")
+    holdIP = true
+    let waitingOnNetwork = Task { await model.open(dedicated) }
+    while slowIP == nil { await Task.yield() }
+    let canReviewMonitoringWhileIPWaits = model.prepare(.monitoring(false))
+    if let canReviewMonitoringWhileIPWaits { model.cancel(canReviewMonitoringWhileIPWaits) }
+    holdIP = false
+    slowIP?.resume()
+    slowIP = nil
+    await waitingOnNetwork.value
+    expect(canReviewMonitoringWhileIPWaits != nil, "slow IP details must not lock out monitoring after its own state is loaded")
+    dedicatedTaskUnreadable = true
+    await model.refresh(dedicated)
+    expect(model.prepare(.reboot) == nil && model.unavailableReason(.reboot)?.contains("任务状态不完整") == true,
+           "boot-state omits reboot lookup failures; independent unreadable tasks still block reboot")
+    expect(model.allows(.monitoring(false)), "unreadable power task does not block monitoring")
+    dedicatedTaskUnreadable = false
+    dedicatedPower = "unknown"
+    await model.refresh(dedicated)
+    expect(model.prepare(.reboot) == nil, "do not reboot when power state is unknown")
+    dedicatedPower = "poweron"
+    await model.refresh(dedicated)
     let cancelled = model.prepare(.monitoring(false))!
     model.cancel(cancelled)
     await model.confirm(cancelled)
@@ -106,7 +142,7 @@ func testServiceFixtures() async throws {
     expect(writes.count == 1 && model.detail.monitoring.value == false, "single-use write with readback")
     let reboot = model.prepare(.reboot)!
     await model.confirm(reboot)
-    expect(model.notice == .accepted && writes.last?.url?.lastPathComponent == "reboot", "dedicated reboot accepted, not called completed")
+    expect(model.notice == .accepted(.reboot, taskID: "9007199254740993") && writes.last?.url?.lastPathComponent == "reboot", "dedicated reboot accepted, not called completed")
     await model.confirm(model.prepare(.alias(""))!)
     expect(model.displayName(model.services.value!.first!) == "ns.fixture.test", "cleared alias is read back")
     let stale = model.prepare(.reboot)!
@@ -132,6 +168,7 @@ func testServiceFixtures() async throws {
     await model.refresh(vps)
     await model.confirm(model.prepare(.reboot)!)
     expect(writes.last?.url?.path == "/api/vps-control/vps.fixture.test/reboot", "VPS reboot uses VPS route")
+    expect(model.notice == .accepted(.reboot, taskID: "987"), "VPS power returns nested task ID")
     stopResult = 409
     let stop = model.prepare(.stop)!
     await model.confirm(stop)
@@ -170,5 +207,24 @@ func testServiceFixtures() async throws {
     slowIP?.resume()
     await beforeDisconnect.value
     expect(model.accountID == nil && model.detail.ips.value == nil && !model.isLoadingDetail, "discard an in-flight result on disconnect")
+    holdIP = false
+    writes.removeAll()
+    model.connect(client, token: "fixture-session")
+    await model.loadAccounts()
+    await model.open(dedicated)
+    await model.loadBootModes(dedicated)
+    expect(model.prepare(.bootMode(1)) == nil && model.prepare(.bootMode(3)) == nil && model.prepare(.bootMode(4)) == nil,
+           "cannot select current, unreadable or unlisted boot options")
+    let mode = model.prepare(.bootMode(2))!
+    await model.refresh(dedicated)
+    expect(!model.canConfirm(mode), "refresh invalidates the reviewed boot change even if still selectable")
+    await model.confirm(mode)
+    expect(writes.isEmpty, "stale boot confirmation sends nothing")
+    await model.loadBootModes(dedicated)
+    await model.confirm(model.prepare(.bootMode(2))!)
+    expect(writes.map { $0.url!.lastPathComponent } == ["boot-mode"], "boot-mode change never chains a reboot")
+    expect(model.detail.boot.value?.bootId == 2 && model.detail.bootModes.value == nil, "read back boot state, discard the previous option catalog")
+    await model.loadBootModes(dedicated)
+    expect(model.prepare(.bootMode(2)) == nil && model.prepare(.bootMode(1)) != nil, "changed bootId becomes current on reread")
     print("Dedicated-server and VPS management fixtures passed")
 }

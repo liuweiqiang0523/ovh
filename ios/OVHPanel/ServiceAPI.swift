@@ -95,8 +95,21 @@ struct ServiceNetwork: Decodable {
 
 struct ServiceBoot: Decodable {
     struct Reboot: Decodable { let status: String? }
+    let bootId: Int64?
     let powerState, bootType, effect, description: String?
     let reboot: Reboot?
+}
+
+struct ServiceBootModes: Decodable {
+    struct Mode: Decodable, Identifiable {
+        let id: Int64
+        let bootType, description, error: String?
+        let active: Bool
+        var title: String { "\(bootType ?? "未知") · #\(id)" }
+    }
+    let currentBootId: Int64?
+    let bootModes: [Mode]
+    let failed: Int?
 }
 
 struct ServiceOS: Decodable {
@@ -131,22 +144,31 @@ struct ServiceTasks: Decodable {
 }
 
 enum ServiceAction: Equatable {
-    case reboot, start, stop, monitoring(Bool), alias(String)
+    case reboot, start, stop, monitoring(Bool), alias(String), bootMode(Int64)
+
+    static func validAlias(_ alias: String) -> Bool {
+        alias.unicodeScalars.count <= 64 && alias == alias.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            !alias.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
 
     var title: String {
         switch self {
         case .reboot: return "重启"
         case .start: return "开机"
+        case .bootMode: return "更改下次启动模式"
         case .stop: return "关机"
         case .monitoring(let enabled): return enabled ? "开启 OVH 监控" : "关闭 OVH 监控"
         case .alias(let alias): return alias.isEmpty ? "清除面板别名" : "保存面板别名"
         }
     }
 
+    var isPowerAction: Bool { self == .start || self == .stop || self == .reboot }
+
     var effect: String {
         switch self {
         case .reboot: return "重启期间机器上的服务将暂时中断，并按当前启动配置启动。"
         case .start: return "OVH 将提交开机任务。请求受理不代表机器已经启动。"
+        case .bootMode(let id): return "将下次启动项设为 #\(id)。此操作不会重启；更改只在下次启动时生效。"
         case .stop: return "机器上的服务将停止。关机不会停止 VPS 计费。"
         case .monitoring(let enabled): return enabled ? "这将开启 OVH 对此独立服务器的监控。" : "这将关闭 OVH 对此独立服务器的监控，可能不再收到相关告警。"
         case .alias(let alias): return alias.isEmpty ? "恢复默认名称，不会修改主机名。" : "面板将显示“\(alias)”，不会修改主机名。"
@@ -171,10 +193,40 @@ extension PanelAPI {
     private struct BillingEnvelope: Decodable { let serviceInfo: ServiceBilling }
     private struct IPEnvelope: Decodable { let ips: [ServiceIP] }
     private struct MonitoringEnvelope: Decodable { let monitoring: Bool }
+    private struct PowerAck: Decodable {
+        struct ID: Decodable {
+            let value: String
+            init(from decoder: Decoder) throws {
+                let field = try decoder.singleValueContainer()
+                if let id = try? field.decode(Int64.self), id > 0 { value = String(id) }
+                else {
+                    let raw = try field.decode(String.self)
+                    guard let id = Int64(raw), id > 0, raw == String(id) else { throw PanelError.invalidResponse }
+                    value = raw
+                }
+            }
+        }
+        struct Task: Decodable {
+            let id: ID?
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: Keys.self)
+                id = try? fields.decode(ID.self, forKey: .id)
+            }
+            private enum Keys: CodingKey { case id }
+        }
+        let identifier: String?
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            identifier = (try? fields.decode(ID.self, forKey: .taskId))?.value ??
+                (try? fields.decode(Task.self, forKey: .task))?.id?.value
+        }
+        private enum Keys: CodingKey { case taskId, task }
+    }
     private struct Ack: Decodable {}
     private struct AliasAck: Decodable { let status, service_name, alias: String }
     private struct MonitoringBody: Encodable { let enabled: Bool }
     private struct AliasBody: Encodable { let alias: String }
+    private struct BootModeBody: Codable { let bootId: Int64 }
 
     private func scope(_ accountID: String) throws -> [URLQueryItem] {
         guard QueueAction.allowsID(accountID) else { throw PanelError.invalidResponse }
@@ -234,6 +286,12 @@ extension PanelAPI {
     func serviceBoot(_ target: ServiceTarget, token: String?) async throws -> ServiceBoot {
         try await serviceRead(target, "boot-state", token: token)
     }
+    func serviceBootModes(_ target: ServiceTarget, token: String?) async throws -> ServiceBootModes {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        let result: ServiceBootModes = try await serviceRead(target, "boot-mode", token: token)
+        guard Set(result.bootModes.map(\.id)).count == result.bootModes.count else { throw PanelError.invalidResponse }
+        return result
+    }
     func serviceMonitoring(_ target: ServiceTarget, token: String?) async throws -> Bool {
         let result: MonitoringEnvelope = try await serviceRead(target, "monitoring", token: token)
         return result.monitoring
@@ -245,27 +303,33 @@ extension PanelAPI {
         try await serviceRead(target, "tasks", token: token)
     }
 
-    func applyServiceAction(_ action: ServiceAction, to target: ServiceTarget, token: String?) async throws {
+    func applyServiceAction(_ action: ServiceAction, to target: ServiceTarget, token: String?) async throws -> String? {
         let query = try scope(target.accountID)
         let route: String
         switch action {
         case .alias(let alias):
-            guard alias.count <= 64, alias == alias.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !alias.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { throw PanelError.invalidResponse }
+            guard ServiceAction.validAlias(alias) else { throw PanelError.invalidResponse }
             let result: AliasAck = try await send(servicePath(target, "alias", kind: .dedicated), token: token, method: "PUT",
                                                   body: JSONEncoder().encode(AliasBody(alias: alias)), query: query)
             guard result.status == "success", result.service_name == target.name, result.alias == alias else { throw PanelError.invalidResponse }
-            return
+            return nil
         case .monitoring(let enabled):
             guard target.kind == .dedicated else { throw PanelError.invalidResponse }
             let _: ServiceEnvelope<Ack> = try await send(servicePath(target, "monitoring"), token: token, method: "PUT",
                                                         body: JSONEncoder().encode(MonitoringBody(enabled: enabled)), query: query)
-            return
+            return nil
+        case .bootMode(let id):
+            guard target.kind == .dedicated, id > 0 else { throw PanelError.invalidResponse }
+            let response: ServiceEnvelope<BootModeBody> = try await send(servicePath(target, "boot-mode"), token: token, method: "PUT",
+                body: JSONEncoder().encode(BootModeBody(bootId: id)), query: query)
+            guard response.value.bootId == id else { throw PanelError.invalidResponse }
+            return nil
         case .start, .stop:
             guard target.kind == .vps else { throw PanelError.invalidResponse }
             route = action == .start ? "start" : "stop"
         case .reboot: route = "reboot"
         }
-        let _: ServiceEnvelope<Ack> = try await send(servicePath(target, route), token: token, method: "POST", query: query)
+        let response: ServiceEnvelope<PowerAck> = try await send(servicePath(target, route), token: token, method: "POST", query: query)
+        return response.value.identifier
     }
 }
