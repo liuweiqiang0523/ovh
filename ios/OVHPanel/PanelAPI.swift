@@ -234,12 +234,13 @@ enum QueueAction: Equatable {
 }
 
 enum PanelError: Error, Equatable, Codable {
-    case alreadyOrdered, rescueBootChanged, receiptStorageUnavailable, receiptOutcomeUnknown
+    case alreadyOrdered, rescueBootChanged, receiptStorageUnavailable, receiptOutcomeUnknown, burstUnsupported
     case rescueExitUnavailable, rescueExitUntrackable, rescueExitRebootFailed, rescueExitAlreadyRequested, rescueExitBootWriteFailed
     case offline, invalidResponse, redirect, invalidSession, setupRequired, badCredentials, rateLimited, http(Int)
 
     var message: String {
         switch self {
+        case .burstUnsupported: return "此服务器不支持 Burst。"
         case .receiptStorageUnavailable: return "无法保存本机回执。请解锁设备并刷新；不要重试可能已提交的操作。"
         case .receiptOutcomeUnknown: return "本机保存了提交记录，但未取得操作回执。"
         case .alreadyOrdered: return "任务已下单，不能恢复或改为暂停。"

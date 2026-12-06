@@ -88,6 +88,53 @@ final class ServiceManagementModel: ObservableObject {
     @Published private(set) var renewalPricing: RenewalPricingState = .idle
     private var pricingRead = UUID()
 
+    struct BurstVisit: Identifiable, Equatable {
+        let id = UUID()
+        fileprivate let target: ServiceTarget
+    }
+
+    enum BurstState {
+        case idle, loading, loaded(ServiceBurst), failed(PanelError)
+    }
+
+    private var burstVisit: BurstVisit?
+    @Published private var burst: BurstState = .idle
+
+    func beginBurst(for target: ServiceTarget) -> BurstVisit? {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil, services.error == nil else { return nil }
+        let visit = BurstVisit(target: target)
+        burstVisit = visit
+        burst = .idle
+        return visit
+    }
+
+    func endBurst(_ visit: BurstVisit) {
+        guard burstVisit == visit else { return }
+        burstVisit = nil
+        burst = .idle
+    }
+
+    func burstState(for visit: BurstVisit) -> BurstState? {
+        burstVisit == visit ? burst : nil
+    }
+
+    func loadBurst(_ visit: BurstVisit) async {
+        guard burstVisit == visit, !Task.isCancelled, let api else { return }
+        if case .loading = burst { return }
+        burst = .loading
+        defer {
+            if burstVisit == visit, case .loading = burst { burst = .idle }
+        }
+        let result = await attempt { try await api.serviceBurst(visit.target, token: token) }
+        // Selection and session resets both clear the visit. Do not expire a newer
+        // session or clear its loading state on behalf of a dismissed page.
+        guard burstVisit == visit, !Task.isCancelled, !expired(result) else { return }
+        switch result {
+        case .success(let value): burst = .loaded(value)
+        case .failure(let error): burst = .failed(error)
+        }
+    }
+
     enum SecondaryDNSState {
         case idle, loading, loaded(ServiceSecondaryDNS), failed(PanelError)
     }
@@ -169,6 +216,8 @@ final class ServiceManagementModel: ObservableObject {
         selection = UUID()
         selected = nil
         renewalPricing = .idle
+        burstVisit = nil
+        burst = .idle
         secondaryDNSVisit = nil
         secondaryDNS = .idle
         interventionHistory = .idle

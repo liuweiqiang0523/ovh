@@ -94,6 +94,7 @@ struct ServiceManagementDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var page: Page = .overview
     @State private var presentingPricing = false
+    @State private var burstVisit: ServiceManagementModel.BurstVisit?
     @State private var secondaryDNSVisit: ServiceManagementModel.SecondaryDNSVisit?
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
@@ -192,6 +193,10 @@ struct ServiceManagementDetail: View {
         .onChange(of: presentingPricing) { presented in
             if !presented { model.clearRenewalPricing(for: target) }
         }
+        .sheet(item: burstPresentation) { visit in
+            burstDetail(visit)
+                .onDisappear { dismissBurst(visit) }
+        }
         .sheet(item: secondaryDNSPresentation) { visit in
             secondaryDNSDetail(visit)
                 .onDisappear { dismissSecondaryDNS(visit) }
@@ -199,6 +204,7 @@ struct ServiceManagementDetail: View {
         .onChange(of: model.selected) { selected in
             if selected != target {
                 presentingPricing = false
+                if let visit = burstVisit { dismissBurst(visit) }
                 if let visit = secondaryDNSVisit { dismissSecondaryDNS(visit) }
             }
         }
@@ -242,6 +248,58 @@ struct ServiceManagementDetail: View {
         .sheet(item: $snapshotApproval) { reviewed in
             snapshotReview(reviewed)
                 .interactiveDismissDisabled()
+        }
+    }
+
+    private var burstPresentation: Binding<ServiceManagementModel.BurstVisit?> {
+        let presentedVisit = burstVisit
+        return Binding(get: { burstVisit }, set: { item in
+            if item == nil, let presentedVisit { dismissBurst(presentedVisit) }
+        })
+    }
+
+    private func dismissBurst(_ visit: ServiceManagementModel.BurstVisit) {
+        model.endBurst(visit)
+        if burstVisit == visit { burstVisit = nil }
+    }
+
+    private func burstDetail(_ visit: ServiceManagementModel.BurstVisit) -> some View {
+        NavigationStack {
+            List {
+                if let state = model.burstState(for: visit) {
+                    switch state {
+                    case .idle, .loading:
+                        ProgressView("正在读取 Burst…")
+                    case .failed(let error):
+                        Notice(text: "无法读取 Burst。\(error.message)")
+                    case .loaded(let burst):
+                        LabeledContent("状态") {
+                            switch burst.status {
+                            case .active: Text("已启用")
+                            case .inactive: Text("未启用")
+                            case .locked: Text("未启用（已锁定）")
+                            case .unknown: Text("未知")
+                            case .unsupported: Text("此服务器不支持 Burst")
+                            }
+                        }
+                        if let capacity = burst.capacity {
+                            LabeledContent("突发带宽", value: "\(capacity.value.formatted()) \(capacity.unit)")
+                        }
+                    }
+                    Notice(text: "面板未提供 Burst 变更的计费规则，无法确认是否产生费用，因此本应用不提供启用或停用操作。")
+                }
+            }
+            .navigationTitle("Burst · 只读")
+            .task { await model.loadBurst(visit) }
+            .refreshable { await model.loadBurst(visit) }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismissBurst(visit) }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("刷新") { Task { await model.loadBurst(visit) } }
+                }
+            }
         }
     }
 
@@ -630,6 +688,12 @@ struct ServiceManagementDetail: View {
             Section("主网络") {
                 fact("主 IP", row.ip, sensitive: true)
                 fact("反向 DNS", row.reverse, sensitive: true)
+                Button {
+                    burstVisit = model.beginBurst(for: target)
+                } label: {
+                    Label("Burst · 只读", systemImage: "bolt")
+                }
+                .disabled(model.selected != target || model.services.error != nil)
                 Button {
                     secondaryDNSVisit = model.beginSecondaryDNS(for: target)
                 } label: {

@@ -28,6 +28,41 @@ struct ManagedService: Decodable, Identifiable {
     var id: String { serviceName }
 }
 
+struct ServiceBurst: Decodable {
+    enum Status { case active, inactive, locked, unknown, unsupported }
+
+    struct Capacity: Decodable {
+        let value: Double
+        let unit: String
+
+        var isRecognized: Bool {
+            value.isFinite && value >= 0 && ["bps", "Kbps", "Mbps", "Gbps", "Tbps", "kb/s", "Mb/s", "Gb/s", "Tb/s", "bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"].contains(unit)
+        }
+    }
+
+    let status: Status
+    let capacity: Capacity?
+
+    fileprivate init(status: Status) {
+        self.status = status
+        capacity = nil
+    }
+
+    private enum Key: CodingKey { case status, capacity }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        switch try? fields.decode(String.self, forKey: .status) {
+        case "active": status = .active
+        case "inactive": status = .inactive
+        case "inactiveLocked": status = .locked
+        default: status = .unknown
+        }
+        let quantity = try? fields.decode(Capacity.self, forKey: .capacity)
+        capacity = quantity.flatMap { $0.isRecognized ? $0 : nil }
+    }
+}
+
 struct ServiceBilling: Decodable {
     let status, expiration, creation, terminationAction, terminationDate: String?
     let renewalType, terminationScheduled, terminationStateUnknown: Bool?
@@ -891,6 +926,36 @@ extension PanelAPI {
     func serviceRenewalPricing(_ target: ServiceTarget, token: String?) async throws -> ServiceRenewalPricing {
         guard target.kind == .dedicated else { throw PanelError.invalidResponse }
         return try await serviceRead(target, "pricing", token: token)
+    }
+
+    func serviceBurst(_ target: ServiceTarget, token: String?) async throws -> ServiceBurst {
+        struct Envelope: Decodable {
+            let success: Bool
+            let burst: ServiceBurst?
+            private enum Key: CodingKey { case success, burst }
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: Key.self)
+                success = try fields.decode(Bool.self, forKey: .success)
+                guard fields.contains(.burst) else { throw PanelError.invalidResponse }
+                burst = try fields.decodeIfPresent(ServiceBurst.self, forKey: .burst)
+            }
+        }
+        struct Unavailable: Decodable { let success, notAvailable: Bool }
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        do {
+            // The scoped handler makes a single SDK GET with a 60-second upstream timeout.
+            let result: Envelope = try await send(servicePath(target, "burst"), token: token, query: scope(target.accountID),
+                mapHTTPError: { status, code, data in
+                    guard status == 404, code == "EA43E3E3C",
+                          let body = try? JSONDecoder().decode(Unavailable.self, from: data),
+                          !body.success, body.notAvailable else { return nil }
+                    return .burstUnsupported
+                }, timeout: 70)
+            guard result.success else { throw PanelError.invalidResponse }
+            return result.burst ?? ServiceBurst(status: .unknown)
+        } catch PanelError.burstUnsupported {
+            return ServiceBurst(status: .unsupported)
+        }
     }
 
     func serviceSecondaryDNS(_ target: ServiceTarget, token: String?) async throws -> ServiceSecondaryDNS {
