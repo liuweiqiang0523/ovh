@@ -16,10 +16,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Test panel address and origin validation
-        run: |
-          swiftc ios/OVHPanel/PanelAddress.swift ios/Tests/main.swift -o "$RUNNER_TEMP/panel-address-tests"
-          "$RUNNER_TEMP/panel-address-tests"
+      - name: Test panel address and native dashboard with offline fixtures
+        run: bash ios/test.sh
       - name: Build and verify unsigned iPhone IPA
         run: bash ios/build-ipa.sh
       - name: Upload unsigned IPA

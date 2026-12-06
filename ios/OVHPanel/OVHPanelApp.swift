@@ -11,66 +11,29 @@ struct OVHPanelApp: App {
 
 private enum Brand {
     static let name = "幻影狙击手"
-    static let subtitle = "抢购任务与库存监控"
     static let symbol = "scope"
     static let accent = Color(red: 0.28, green: 0.35, blue: 0.85)
 }
 
+@MainActor
 private struct PanelView: View {
     private enum Tab: Hashable { case home, panel, settings }
     @StateObject private var browser = PanelBrowser()
-    @AppStorage("openConsoleOnLaunch") private var openConsoleOnLaunch = true
+    @StateObject private var dashboard = DashboardModel()
     @State private var tab: Tab = .home
-    @State private var didSelectInitialTab = false
     @State private var editing = false
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Image("BrandMark")
-                                .resizable().frame(width: 64, height: 64)
-                                .clipShape(RoundedRectangle(cornerRadius: 16))
-                                .accessibilityHidden(true)
-                            Text(Brand.name).font(.largeTitle.bold()).foregroundStyle(.white)
-                            Text(Brand.subtitle).font(.subheadline).foregroundStyle(.white.opacity(0.82))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(24)
-                        .background(LinearGradient(colors: [Brand.accent.opacity(0.72), Color(red: 0.05, green: 0.08, blue: 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 24))
-                        VStack(alignment: .leading, spacing: 10) {
-                            Label(browser.statusTitle, systemImage: browser.statusSymbol)
-                                .font(.headline)
-                            if let host = browser.address?.host {
-                                Text(host).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
-                            }
-                            Button {
-                                if browser.address == nil { editing = true } else { tab = .panel }
-                            } label: {
-                                Label(browser.address == nil ? "设置 HTTPS 地址" : "打开控制台", systemImage: "arrow.right.circle.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .padding(.top, 6)
-                        }
-                        .padding(18)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
-                    }
-                    .padding(20)
-                }
-                .background(Color(uiColor: .systemGroupedBackground))
-                .navigationTitle("首页")
-                .navigationBarTitleDisplayMode(.inline)
+                NativeDashboard(model: dashboard, address: browser.address,
+                                editAddress: { editing = true }, openWeb: { tab = .panel })
             }
-            .tabItem { Label("首页", systemImage: "house") }.tag(Tab.home)
+            .tabItem { Label("概览", systemImage: "rectangle.grid.1x2") }.tag(Tab.home)
 
             NavigationStack {
                 Group {
-                    if browser.address != nil {
+                    if browser.address != nil && tab == .panel {
                         ZStack(alignment: .top) {
                             WebContent(webView: browser.webView)
                                 .id(ObjectIdentifier(browser.webView))
@@ -103,7 +66,7 @@ private struct PanelView: View {
                                 .frame(height: 2).allowsHitTesting(false).accessibilityHidden(true)
                             }
                         }
-                    } else {
+                    } else if browser.address == nil {
                         VStack(spacing: 16) {
                             Image(systemName: Brand.symbol).font(.largeTitle).foregroundStyle(Brand.accent)
                             Text("尚未配置地址").font(.headline)
@@ -112,7 +75,13 @@ private struct PanelView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-                .navigationTitle("控制台")
+                .onAppear {
+                    if tab == .panel { browser.openIfNeeded() }
+                }
+                .onChange(of: tab) { selection in
+                    if selection == .panel { browser.openIfNeeded() }
+                }
+                .navigationTitle("网页控制台")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
@@ -121,11 +90,11 @@ private struct PanelView: View {
                     }
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button { browser.reload() } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                            .disabled(browser.address == nil)
+                            .disabled(browser.address == nil || tab != .panel)
                     }
                 }
             }
-            .tabItem { Label("控制台", systemImage: Brand.symbol) }.tag(Tab.panel)
+            .tabItem { Label("网页", systemImage: "globe") }.tag(Tab.panel)
 
             NavigationStack {
                 Form {
@@ -137,9 +106,11 @@ private struct PanelView: View {
                                     .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
                             }
                         }
-                    } footer: { Text("地址仅保存在设备上。登录由现有网页处理。") }
-                    Section("启动") {
-                        Toggle("启动时直达控制台", isOn: $openConsoleOnLaunch)
+                    } footer: { Text("地址仅保存在设备上。网页控制台与原生概览使用独立会话。") }
+                    if dashboard.signedIn {
+                        Section {
+                            Button("退出原生会话", role: .destructive) { dashboard.signOut() }
+                        } footer: { Text("清除本机原生会话及快照，不退出网页控制台。") }
                     }
                     Section("关于") {
                         LabeledContent("应用", value: Brand.name)
@@ -151,15 +122,16 @@ private struct PanelView: View {
             .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
         .tint(Brand.accent)
-        .onAppear {
-            guard !didSelectInitialTab else { return }
-            didSelectInitialTab = true
-            if openConsoleOnLaunch && browser.address != nil { tab = .panel }
+        .task(id: browser.address) {
+            if let address = browser.address { await dashboard.connect(PanelAPI(address: address)) }
         }
         .sheet(isPresented: $editing) {
             AddressEditor(initialValue: browser.address?.absoluteString ?? "") {
-                browser.connect(to: $0)
-                tab = .panel
+                if $0 != browser.address {
+                    dashboard.disconnect()
+                    browser.connect(to: $0)
+                }
+                tab = .home
             }
         }
     }
@@ -224,18 +196,6 @@ private final class PanelBrowser: NSObject, ObservableObject, WKNavigationDelega
     private var observations: [NSKeyValueObservation] = []
     private var activeNavigation: WKNavigation?
 
-    var statusTitle: String {
-        if address == nil { return "未配置地址" }
-        if failed { return "控制台暂不可用" }
-        if loading || !hasContent { return "正在打开控制台" }
-        return "控制台已加载"
-    }
-
-    var statusSymbol: String {
-        if address == nil { return "link.badge.plus" }
-        if failed { return "exclamationmark.circle" }
-        return loading || !hasContent ? "hourglass" : "checkmark.circle.fill"
-    }
     private static let addressKey = "panelHTTPSAddress"
     @Published private(set) var webView = WKWebView()
 
@@ -245,7 +205,6 @@ private final class PanelBrowser: NSObject, ObservableObject, WKNavigationDelega
         if let stored = UserDefaults.standard.string(forKey: Self.addressKey),
            let url = PanelAddress.parse(stored) {
             address = url
-            open(url)
         }
     }
 
@@ -258,9 +217,12 @@ private final class PanelBrowser: NSObject, ObservableObject, WKNavigationDelega
         setupWebView()
         canGoBack = false
         hasContent = false
+        loading = false
+        failed = false
+        progress = 0
+        activeNavigation = nil
         address = url
         UserDefaults.standard.set(url.absoluteString, forKey: Self.addressKey)
-        open(url)
     }
 
     private func setupWebView() {
@@ -296,6 +258,11 @@ private final class PanelBrowser: NSObject, ObservableObject, WKNavigationDelega
         progress = 0
         activeNavigation = webView.load(URLRequest(url: url, timeoutInterval: 25))
         if activeNavigation == nil { finish(failed: true) }
+    }
+
+    func openIfNeeded() {
+        guard let address, !hasContent, !loading, !failed else { return }
+        open(address)
     }
 
     func reload() {

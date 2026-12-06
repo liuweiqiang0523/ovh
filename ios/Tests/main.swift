@@ -15,3 +15,4 @@ for (url, accepted) in [("https://PANEL.example.test/login?next=%2Fadmin", true)
     expect(PanelAddress.sameOrigin(URL(string: url)!, as: base) == accepted, "navigation origin: \(url)")
 }
 print("Panel address and navigation origin tests passed")
+try await testDashboardFixtures()
