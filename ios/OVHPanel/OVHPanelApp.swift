@@ -9,54 +9,123 @@ struct OVHPanelApp: App {
     }
 }
 
+private enum Brand {
+    static let name = "幻影狙击手"
+    static let subtitle = "抢购任务与库存监控"
+    static let symbol = "scope"
+    static let accent = Color(red: 0.28, green: 0.35, blue: 0.85)
+}
+
 private struct PanelView: View {
+    private enum Tab: Hashable { case home, panel, settings }
     @StateObject private var browser = PanelBrowser()
+    @State private var tab: Tab = .home
     @State private var editing = false
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if browser.address != nil {
-                    VStack(spacing: 0) {
-                        if browser.failed {
-                            Label("无法加载面板，请检查网络、地址及 HTTPS 证书。", systemImage: "exclamationmark.triangle")
-                                .font(.footnote)
-                                .padding(12)
+        TabView(selection: $tab) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Image("BrandMark")
+                                .resizable().frame(width: 64, height: 64)
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .accessibilityHidden(true)
+                            Text(Brand.name).font(.largeTitle.bold()).foregroundStyle(.white)
+                            Text(Brand.subtitle).font(.subheadline).foregroundStyle(.white.opacity(0.82))
                         }
-                        WebContent(webView: browser.webView)
-                            .id(ObjectIdentifier(browser.webView))
-                    }
-                } else {
-                    VStack(spacing: 16) {
-                        Image(systemName: "server.rack").font(.largeTitle)
-                        Text("尚未配置面板地址").font(.headline)
-                        Button("填写 HTTPS 地址") { editing = true }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(24)
+                        .background(LinearGradient(colors: [Brand.accent.opacity(0.72), Color(red: 0.05, green: 0.08, blue: 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 24))
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label(browser.address == nil ? "未配置地址" : "已保存地址", systemImage: browser.address == nil ? "link.badge.plus" : "checkmark.circle.fill")
+                                .font(.headline)
+                            if let host = browser.address?.host {
+                                Text(host).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            Button {
+                                if browser.address == nil { editing = true } else { tab = .panel }
+                            } label: {
+                                Label(browser.address == nil ? "设置 HTTPS 地址" : "打开控制台", systemImage: "arrow.right.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .padding(.top, 6)
+                        }
+                        .padding(18)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(20)
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+                .navigationTitle("首页")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .tabItem { Label("首页", systemImage: "house") }.tag(Tab.home)
+
+            NavigationStack {
+                Group {
+                    if browser.address != nil {
+                        VStack(spacing: 0) {
+                            if browser.failed {
+                                Label("无法加载，请检查网络、地址及 HTTPS 证书。", systemImage: "exclamationmark.triangle")
+                                    .font(.footnote).padding(12)
+                            }
+                            WebContent(webView: browser.webView)
+                                .id(ObjectIdentifier(browser.webView))
+                        }
+                    } else {
+                        VStack(spacing: 16) {
+                            Image(systemName: Brand.symbol).font(.largeTitle).foregroundStyle(Brand.accent)
+                            Text("尚未配置地址").font(.headline)
+                            Button("设置 HTTPS 地址") { editing = true }.buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .navigationTitle("控制台")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button { browser.webView.goBack() } label: { Label("返回", systemImage: "chevron.backward") }
+                            .disabled(!browser.canGoBack)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { browser.reload() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                            .disabled(browser.address == nil)
+                    }
                 }
             }
-            .navigationTitle("OVH 面板")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { browser.webView.goBack() } label: {
-                        Label("返回", systemImage: "chevron.backward")
+            .tabItem { Label("控制台", systemImage: Brand.symbol) }.tag(Tab.panel)
+
+            NavigationStack {
+                Form {
+                    Section {
+                        Button { editing = true } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("面板地址", systemImage: "link").foregroundStyle(.primary)
+                                Text(browser.address?.absoluteString ?? "尚未配置")
+                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }
+                    } footer: { Text("地址仅保存在设备上。登录由现有网页处理。") }
+                    Section("关于") {
+                        LabeledContent("应用", value: Brand.name)
+                        LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
                     }
-                    .disabled(!browser.canGoBack)
                 }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { browser.reload() } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(browser.address == nil)
-                    Button { editing = true } label: {
-                        Label("设置面板地址", systemImage: "gearshape")
-                    }
-                }
+                .navigationTitle("设置")
             }
-            .sheet(isPresented: $editing) {
-                AddressEditor(initialValue: browser.address?.absoluteString ?? "") { browser.connect(to: $0) }
+            .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
+        }
+        .tint(Brand.accent)
+        .sheet(isPresented: $editing) {
+            AddressEditor(initialValue: browser.address?.absoluteString ?? "") {
+                browser.connect(to: $0)
+                tab = .panel
             }
         }
     }

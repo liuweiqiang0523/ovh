@@ -17,6 +17,10 @@ bin="$app/OVHPanel"
 test "$(lipo -archs "$bin")" = arm64
 platform="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$app/Info.plist")"
 test "$platform" = iPhoneOS
+display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")"
+test "$display_name" = '幻影狙击手'
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$app/Info.plist" | grep -Fx AppIcon
+test -s "$app/Assets.car"
 xcrun vtool -show-build "$bin" | grep -Eq '^[[:space:]]+platform IOS[[:space:]]*$'
 test ! -e "$app/embedded.mobileprovision"
 test ! -e "$app/_CodeSignature"
