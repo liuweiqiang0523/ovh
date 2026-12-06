@@ -90,6 +90,103 @@ struct QueueTask: Decodable, Identifiable {
     var title: String { planName.flatMap { $0.isEmpty ? nil : $0 } ?? planCode }
 }
 
+struct PurchaseRecord: Decodable, Identifiable {
+    struct Price: Decodable { let withTax: Double?; let currencyCode: String? }
+    let id: String
+    let accountId: String
+    let taskId: String?
+    let planCode: String
+    let datacenter: String
+    let status: String
+    let orderId: String?
+    let orderStatus: String?
+    let purchaseTime: String
+    let expirationTime: String?
+    let duration: String?
+    let options: [String]?
+    let attemptCount: Int?
+    let price: Price?
+}
+
+struct OVHOrder: Decodable, Identifiable {
+    struct Price: Decodable { let text: String? }
+    let orderId: Int64
+    let accountId: String
+    let date: String
+    let orderStatus: String?
+    let expirationDate: String?
+    let retractionDate: String?
+    let priceWithTax: Price?
+    var id: Int64 { orderId }
+}
+
+struct OrderList {
+    let items: [OVHOrder]
+    let partialFailures: Int
+}
+
+struct PanelAccount: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let zone: String
+    var label: String { "\(name) · \(zone) · \(id)" }
+}
+
+struct QueueDraft {
+    enum Mode: String, CaseIterable { case perDatacenter, total }
+    struct Payload: Encodable {
+        let account_id: String
+        let account_ids: [String]
+        let planCode: String
+        let datacenters: [String]
+        let quantity: Int
+        let purchaseMode: Mode.RawValue
+        let options: [String]
+        let retryInterval: Int?
+        let autoPay: Bool
+        let duration: String
+        let coupon: String?
+        var count: Int { account_ids.count * datacenters.count * quantity }
+        var orderLimit: Int { purchaseMode == Mode.total.rawValue ? quantity : quantity * datacenters.count }
+    }
+    var accountIDs: Set<String> = []
+    var planCode = ""
+    var datacenters = ""
+    var quantity = "1"
+    var mode: Mode = .perDatacenter
+    var options = ""
+    var retryInterval = ""
+    var autoPay = false
+    var duration = "P1M"
+    var coupon = ""
+
+    private func trim(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func list(_ value: String) -> [String] { value.components(separatedBy: ",").map(trim) }
+    var payload: Payload? {
+        let accounts = accountIDs.sorted()
+        let plan = trim(planCode)
+        let aliases = ["mum": "ynm", "tor": "ca-east-tor-a", "par-a": "eu-west-par-a", "par-b": "eu-west-par-b", "par-c": "eu-west-par-c"]
+        let sites = list(datacenters).map { site in aliases[site.lowercased()] ?? site.lowercased() }
+        let picked = trim(options).isEmpty ? [] : list(options)
+        let interval = Int(trim(retryInterval))
+        let term = trim(duration).uppercased()
+        let digits = term.dropFirst().dropLast()
+        guard (1...60).contains(accounts.count), accounts.allSatisfy(QueueAction.allowsID),
+              !plan.isEmpty, plan.utf8.count <= 200,
+              !sites.contains(where: { !QueueAction.allowsID($0) }), Set(sites).count == sites.count,
+              let qty = Int(trim(quantity)), (1...20).contains(qty), sites.count <= 60 / accounts.count / qty,
+              !picked.contains(where: \.isEmpty), Set(picked).count == picked.count,
+              trim(retryInterval).isEmpty || interval.map(QueueAction.intervalRange.contains) == true,
+              term.first == "P", term.last == "M" || term.last == "Y",
+              digits.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(digits), (1...120).contains(n) else { return nil }
+        let months = term.last == "Y" ? n * 12 : n
+        guard months <= 120 else { return nil }
+        return Payload(account_id: accounts[0], account_ids: accounts, planCode: plan, datacenters: sites,
+                       quantity: qty, purchaseMode: mode.rawValue, options: picked, retryInterval: interval,
+                       autoPay: autoPay, duration: "P\(months)M", coupon: trim(coupon).isEmpty ? nil : trim(coupon))
+    }
+}
+
 enum QueueAction: Equatable {
     case pause, resume, interval(Int), delete
 
@@ -207,6 +304,55 @@ struct PanelAPI {
         try await send("/api/queue", token: token)
     }
 
+    struct MonitorPauseReceipt: Decodable {
+        let status: String
+        let paused: Bool
+        let pausedTasks: Int
+        let heldTaskIds: [String]?
+    }
+    private struct MonitorPause: Encodable { let optionsKey: String; let paused: Bool }
+    func setMonitorPaused(_ id: Subscription.Identity, paused: Bool, token: String?) async throws -> MonitorPauseReceipt {
+        guard QueueAction.allowsID(id.planCode), id.options.allSatisfy({ !$0.isEmpty && !$0.contains(",") }) else {
+            throw PanelError.invalidResponse
+        }
+        let optionsKey = id.options.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.joined(separator: ",")
+        let body = try JSONEncoder().encode(MonitorPause(optionsKey: optionsKey, paused: paused))
+        let result: MonitorPauseReceipt = try await send("/api/monitor/subscriptions/\(id.planCode)/pause", token: token, body: body)
+        guard result.status == "success", result.paused == paused, result.pausedTasks >= 0 else { throw PanelError.invalidResponse }
+        return result
+    }
+
+    func history(_ token: String?) async throws -> [PurchaseRecord] {
+        try await send("/api/purchase-history", token: token)
+    }
+
+    func orders(accountID: String, token: String?) async throws -> OrderList {
+        var failures = 0
+        let items: [OVHOrder] = try await send("/api/ovh/account/orders", token: token,
+                                               query: [URLQueryItem(name: "account", value: accountID)]) { response in
+            failures = max(0, Int(response.value(forHTTPHeaderField: "X-Partial-Failures") ?? "") ?? 0)
+        }
+        guard items.allSatisfy({ $0.accountId == accountID && $0.orderId > 0 }),
+              Set(items.map(\.id)).count == items.count else { throw PanelError.invalidResponse }
+        return OrderList(items: items, partialFailures: failures)
+    }
+
+    private struct Accounts: Decodable { let accounts: [PanelAccount] }
+    func accounts(_ token: String?) async throws -> [PanelAccount] {
+        let result: Accounts = try await send("/api/accounts", token: token)
+        guard Set(result.accounts.map(\.id)).count == result.accounts.count else { throw PanelError.invalidResponse }
+        return result.accounts
+    }
+
+    private struct CreationReceipt: Decodable { let status: String; let id: String; let ids: [String]; let count: Int }
+    func createQueue(_ payload: QueueDraft.Payload, token: String?) async throws -> Int {
+        let receipt: CreationReceipt = try await send("/api/queue", token: token, body: JSONEncoder().encode(payload))
+        guard receipt.status == "success", receipt.count == payload.count, receipt.ids.count == receipt.count,
+              receipt.ids.first == receipt.id, receipt.ids.allSatisfy(QueueAction.allowsID),
+              Set(receipt.ids).count == receipt.count else { throw PanelError.invalidResponse }
+        return receipt.count
+    }
+
     private struct QueueReceipt: Decodable { let status: String }
     private struct StatusChange: Encodable { let status: String }
     private struct IntervalChange: Encodable { let retryInterval: Int }
@@ -229,7 +375,7 @@ struct PanelAPI {
     }
 
     private func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
-                                    query: [URLQueryItem]? = nil) async throws -> T {
+                                    query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse) -> Void)? = nil) async throws -> T {
         // The web client uses origin-root /api even when its entry URL contains a path.
         guard PanelAddress.isHTTPS(address), var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else {
             throw PanelError.invalidResponse
@@ -268,6 +414,7 @@ struct PanelAPI {
             }
         }
         guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw PanelError.invalidResponse }
+        inspect?(http)
         return result
     }
 }

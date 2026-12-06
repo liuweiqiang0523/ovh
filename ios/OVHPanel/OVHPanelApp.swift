@@ -1,5 +1,15 @@
 import SwiftUI
 
+extension View {
+    @ViewBuilder func panelPrimaryAction() -> some View {
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glassProminent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
 @main
 struct OVHPanelApp: App {
     var body: some Scene { WindowGroup { PanelView() } }
@@ -77,7 +87,7 @@ private struct PanelView: View {
             if model.signedIn {
                 Section {
                     Button("退出原生会话", role: .destructive) { signingOut = true }
-                        .disabled(model.isChangingQueue)
+                        .disabled(model.isMutating)
                 } footer: { Text("清除本机原生会话及快照，不退出浏览器会话，也不停止服务端任务。") }
             }
             Section("关于") {

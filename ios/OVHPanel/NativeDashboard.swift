@@ -57,6 +57,7 @@ struct HomeScreen: View {
                         .textContentType(.password)
 #endif
                     Button("登录", action: signIn)
+                        .panelPrimaryAction()
                         .disabled(model.isConnecting || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passphrase.isEmpty)
                     if model.isConnecting { ProgressView("正在登录…") }
                 }
@@ -221,9 +222,19 @@ struct MonitoringScreen: View {
 struct SubscriptionDetail: View {
     @ObservedObject var model: DashboardModel
     let id: Subscription.Identity
+    @State private var approval: DashboardModel.MonitorApproval?
+    @State private var showingConfirmation = false
 
     var body: some View {
         List {
+            if let notice = model.monitorNotice {
+                switch notice {
+                case .saved(let paused, let held):
+                    Text("监控已更新；暂停了 \(paused) 个关联任务，有 \(held) 个任务仍保持暂停。")
+                case .uncertain(let error):
+                    Notice(text: "未能确认变更。\(error.message) 请刷新并核对监控和队列。")
+                }
+            }
             SnapshotSection(title: "订阅", data: model.subscriptions, loading: model.isRefreshing) { subs in
                 if let sub = subs.first(where: { $0.id == id }) {
                     LabeledContent("机型", value: sub.serverName ?? sub.planCode)
@@ -234,6 +245,10 @@ struct SubscriptionDetail: View {
                 } else { Text("当前列表中没有此订阅") }
             }
             if let sub = model.subscriptions.value?.first(where: { $0.id == id }) {
+                Button(sub.paused == true ? "恢复订阅" : "暂停订阅") {
+                    approval = model.prepareMonitorToggle(id)
+                    showingConfirmation = approval != nil
+                }.disabled(!model.canManageMonitor)
                 Section("最近库存状态") {
                     let stock = sub.lastStatus ?? [:]
                     if stock.isEmpty { Text("暂无库存记录").foregroundStyle(.secondary) }
@@ -244,6 +259,14 @@ struct SubscriptionDetail: View {
             }
         }
         .navigationTitle("订阅详情")
+        .confirmationDialog("确认订阅操作", isPresented: $showingConfirmation, titleVisibility: .visible, presenting: approval) { item in
+            Button(item.paused ? "确认暂停" : "确认恢复", role: item.paused ? nil : .destructive) {
+                Task { await model.confirmMonitorToggle(item) }
+            }
+            Button("取消", role: .cancel) { model.cancelMonitorToggle(item) }
+        } message: { item in
+            Text(item.paused ? "暂停库存检查、通知和自动下单，也可能暂停关联队列任务；不会撤销已下订单。" : "恢复库存检查；已配置自动下单的订阅可能产生真实订单。此前暂停的队列任务不会自动恢复。")
+        }
         .panelRefresh(model, .monitoring)
     }
 }
@@ -309,6 +332,6 @@ extension View {
         Button { Task { await model.refresh(scope) } } label: {
             if model.isRefreshing { ProgressView().accessibilityLabel("正在刷新") }
             else { Label("刷新", systemImage: "arrow.clockwise") }
-        }.disabled(model.isRefreshing || model.isChangingQueue)
+        }.disabled(model.isRefreshing || model.isMutating)
     }
 }
