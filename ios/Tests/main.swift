@@ -16,3 +16,5 @@ for (url, accepted) in [("https://PANEL.example.test/login?next=%2Fadmin", true)
 }
 print("Panel address and navigation origin tests passed")
 try await testDashboardFixtures()
+await testQueueFixtures()
+try testStockFixtures()

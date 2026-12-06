@@ -1,138 +1,94 @@
 import SwiftUI
-import UIKit
-import WebKit
 
 @main
 struct OVHPanelApp: App {
-    var body: some Scene {
-        WindowGroup { PanelView() }
-    }
-}
-
-private enum Brand {
-    static let name = "幻影狙击手"
-    static let symbol = "scope"
-    static let accent = Color(red: 0.28, green: 0.35, blue: 0.85)
+    var body: some Scene { WindowGroup { PanelView() } }
 }
 
 @MainActor
 private struct PanelView: View {
-    private enum Tab: Hashable { case home, panel, settings }
-    @StateObject private var browser = PanelBrowser()
-    @StateObject private var dashboard = DashboardModel()
+    private enum Tab: Hashable { case home, stock, queue, monitoring, settings }
+    @AppStorage("panelHTTPSAddress") private var storedAddress = ""
+    @StateObject private var model = DashboardModel()
     @State private var tab: Tab = .home
     @State private var editing = false
+    @State private var signingOut = false
+    private var address: URL? { PanelAddress.parse(storedAddress) }
 
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                NativeDashboard(model: dashboard, address: browser.address,
-                                editAddress: { editing = true }, openWeb: { tab = .panel })
+                HomeScreen(model: model, address: address, settings: { tab = .settings },
+                           stock: { tab = .stock }, queue: { tab = .queue }, monitoring: { tab = .monitoring })
             }
-            .tabItem { Label("概览", systemImage: "rectangle.grid.1x2") }.tag(Tab.home)
-
+            .tabItem { Label("首页", systemImage: "house") }.tag(Tab.home)
             NavigationStack {
-                Group {
-                    if browser.address != nil && tab == .panel {
-                        ZStack(alignment: .top) {
-                            WebContent(webView: browser.webView)
-                                .id(ObjectIdentifier(browser.webView))
-                                .accessibilityHidden(!browser.hasContent || browser.failed)
-                                .allowsHitTesting(browser.hasContent && !browser.failed)
-                            if browser.failed || !browser.hasContent {
-                                VStack(spacing: 14) {
-                                    Image(systemName: browser.failed ? "wifi.exclamationmark" : Brand.symbol)
-                                        .font(.system(size: 36)).foregroundStyle(Brand.accent)
-                                    Text(browser.failed ? "控制台暂不可用" : "正在打开控制台").font(.headline)
-                                    if browser.failed {
-                                        Text("检查网络、面板地址或 HTTPS 证书后重试。")
-                                            .font(.subheadline).foregroundStyle(.secondary)
-                                        Button("重试") { browser.reload() }.buttonStyle(.borderedProminent)
-                                        Button("检查地址") { editing = true }
-                                    } else {
-                                        ProgressView().accessibilityLabel("正在加载")
-                                    }
-                                }
-                                .multilineTextAlignment(.center)
-                                .padding(24)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Color(uiColor: .systemBackground))
-                            }
-                            if browser.hasContent && browser.loading && !browser.failed {
-                                GeometryReader { proxy in
-                                    Rectangle().fill(Brand.accent)
-                                        .frame(width: proxy.size.width * browser.progress, height: 2)
-                                }
-                                .frame(height: 2).allowsHitTesting(false).accessibilityHidden(true)
-                            }
-                        }
-                    } else if browser.address == nil {
-                        VStack(spacing: 16) {
-                            Image(systemName: Brand.symbol).font(.largeTitle).foregroundStyle(Brand.accent)
-                            Text("尚未配置地址").font(.headline)
-                            Button("设置 HTTPS 地址") { editing = true }.buttonStyle(.borderedProminent)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .onAppear {
-                    if tab == .panel { browser.openIfNeeded() }
-                }
-                .onChange(of: tab) { selection in
-                    if selection == .panel { browser.openIfNeeded() }
-                }
-                .navigationTitle("网页控制台")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button { browser.webView.goBack() } label: { Label("返回", systemImage: "chevron.backward") }
-                            .disabled(!browser.canGoBack)
-                    }
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button { browser.reload() } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                            .disabled(browser.address == nil || tab != .panel)
-                    }
-                }
+                StockScreen(model: model, goHome: { tab = .home })
+                    .navigationDestination(for: StockRoute.self) { StockDetail(model: model, planCode: $0.planCode) }
             }
-            .tabItem { Label("网页", systemImage: "globe") }.tag(Tab.panel)
-
+            .id(model.sessionID)
+            .tabItem { Label("库存", systemImage: "shippingbox") }.tag(Tab.stock)
             NavigationStack {
-                Form {
-                    Section {
-                        Button { editing = true } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Label("面板地址", systemImage: "link").foregroundStyle(.primary)
-                                Text(browser.address?.absoluteString ?? "尚未配置")
-                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                        }
-                    } footer: { Text("地址仅保存在设备上。网页控制台与原生概览使用独立会话。") }
-                    if dashboard.signedIn {
-                        Section {
-                            Button("退出原生会话", role: .destructive) { dashboard.signOut() }
-                        } footer: { Text("清除本机原生会话及快照，不退出网页控制台。") }
-                    }
-                    Section("关于") {
-                        LabeledContent("应用", value: Brand.name)
-                        LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
-                    }
-                }
-                .navigationTitle("设置")
+                QueueScreen(model: model, goHome: { tab = .home })
+                    .navigationDestination(for: QueueRoute.self) { QueueDetail(model: model, taskID: $0.taskID) }
             }
-            .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
+            .id(model.sessionID)
+            .tabItem { Label("队列", systemImage: "list.bullet.rectangle") }.tag(Tab.queue)
+            NavigationStack {
+                MonitoringScreen(model: model, goHome: { tab = .home })
+                    .navigationDestination(for: Subscription.Identity.self) { SubscriptionDetail(model: model, id: $0) }
+            }
+            .id(model.sessionID)
+            .tabItem { Label("监控", systemImage: "waveform.path") }.tag(Tab.monitoring)
+            NavigationStack { settingsScreen }
+                .tabItem { Label("设置", systemImage: "gearshape") }.tag(Tab.settings)
         }
-        .tint(Brand.accent)
-        .task(id: browser.address) {
-            if let address = browser.address { await dashboard.connect(PanelAPI(address: address)) }
+        .tint(Color(red: 0.28, green: 0.35, blue: 0.85))
+        .task(id: address) {
+            if let address { await model.connect(PanelAPI(address: address)) }
+            else { model.disconnect() }
         }
         .sheet(isPresented: $editing) {
-            AddressEditor(initialValue: browser.address?.absoluteString ?? "") {
-                if $0 != browser.address {
-                    dashboard.disconnect()
-                    browser.connect(to: $0)
+            AddressEditor(initialValue: storedAddress) { url in
+                if url != address {
+                    model.disconnect()
+                    storedAddress = url.absoluteString
                 }
                 tab = .home
             }
+        }
+    }
+
+    private var settingsScreen: some View {
+        Form {
+            Section {
+                Button { editing = true } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("面板地址", systemImage: "link")
+                        Text(address?.absoluteString ?? "尚未配置").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if let address {
+                    Link(destination: address) { Label("在系统浏览器打开控制台", systemImage: "arrow.up.right.square") }
+                }
+            } header: { Text("连接") } footer: {
+                Text("地址仅保存在本机。浏览器不会收到原生令牌，并可能要求单独登录。")
+            }
+            if model.signedIn {
+                Section {
+                    Button("退出原生会话", role: .destructive) { signingOut = true }
+                        .disabled(model.isChangingQueue)
+                } footer: { Text("清除本机原生会话及快照，不退出浏览器会话，也不停止服务端任务。") }
+            }
+            Section("关于") {
+                LabeledContent("应用", value: "幻影狙击手")
+                LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
+            }
+        }
+        .navigationTitle("设置")
+        .confirmationDialog("退出原生会话？", isPresented: $signingOut, titleVisibility: .visible) {
+            Button("退出", role: .destructive) { model.signOut(); tab = .home }
+            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -140,7 +96,7 @@ private struct PanelView: View {
 private struct AddressEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var value: String
-    private let save: (URL) -> Void
+    let save: (URL) -> Void
 
     init(initialValue: String, save: @escaping (URL) -> Void) {
         _value = State(initialValue: initialValue)
@@ -153,21 +109,22 @@ private struct AddressEditor: View {
             Form {
                 Section {
                     TextField("https://", text: $value)
+#if os(iOS)
                         .keyboardType(.URL)
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
+#endif
                         .autocorrectionDisabled()
                         .accessibilityLabel("面板 HTTPS 地址")
                 } footer: {
-                    Text("填写完整的 HTTPS 地址，可包含端口与路径；不要附带账号、查询参数或片段。地址仅保存在 App 设置中。")
+                    Text("可包含端口与路径；不要附带账号、查询参数或片段。保存新地址会清除当前会话和快照。")
                 }
             }
             .navigationTitle("面板地址")
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button("保存并连接") {
                         guard let address else { return }
                         save(address)
                         dismiss()
@@ -176,180 +133,5 @@ private struct AddressEditor: View {
                 }
             }
         }
-    }
-}
-
-private struct WebContent: UIViewRepresentable {
-    let webView: WKWebView
-    func makeUIView(context: Context) -> WKWebView { webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-}
-
-@MainActor
-private final class PanelBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    @Published private(set) var address: URL?
-    @Published private(set) var failed = false
-    @Published private(set) var canGoBack = false
-    @Published private(set) var hasContent = false
-    @Published private(set) var loading = false
-    @Published private(set) var progress: CGFloat = 0
-    private var observations: [NSKeyValueObservation] = []
-    private var activeNavigation: WKNavigation?
-
-    private static let addressKey = "panelHTTPSAddress"
-    @Published private(set) var webView = WKWebView()
-
-    override init() {
-        super.init()
-        setupWebView()
-        if let stored = UserDefaults.standard.string(forKey: Self.addressKey),
-           let url = PanelAddress.parse(stored) {
-            address = url
-        }
-    }
-
-    func connect(to url: URL) {
-        if url == address { return }
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        webView = WKWebView()
-        setupWebView()
-        canGoBack = false
-        hasContent = false
-        loading = false
-        failed = false
-        progress = 0
-        activeNavigation = nil
-        address = url
-        UserDefaults.standard.set(url.absoluteString, forKey: Self.addressKey)
-    }
-
-    private func setupWebView() {
-        // The default persistent WebKit store keeps the existing web login and preferences.
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
-        webView.scrollView.alwaysBounceVertical = true
-        let refresh = UIRefreshControl()
-        refresh.addTarget(self, action: #selector(refreshRequested), for: .valueChanged)
-        webView.scrollView.refreshControl = refresh
-        observations = [
-            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
-                Task { @MainActor in
-                    guard let self, self.webView === view else { return }
-                    self.progress = CGFloat(view.estimatedProgress)
-                }
-            },
-            webView.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
-                Task { @MainActor in
-                    guard let self, self.webView === view else { return }
-                    self.canGoBack = view.canGoBack
-                }
-            }
-        ]
-    }
-
-    @objc private func refreshRequested() { reload() }
-
-    private func open(_ url: URL) {
-        failed = false
-        loading = true
-        progress = 0
-        activeNavigation = webView.load(URLRequest(url: url, timeoutInterval: 25))
-        if activeNavigation == nil { finish(failed: true) }
-    }
-
-    func openIfNeeded() {
-        guard let address, !hasContent, !loading, !failed else { return }
-        open(address)
-    }
-
-    func reload() {
-        guard let address else { return }
-        if failed || webView.url == nil {
-            open(address)
-        } else {
-            loading = true
-            progress = 0
-            activeNavigation = webView.reload()
-            if activeNavigation == nil { open(address) }
-        }
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = action.request.url, let address else {
-            decisionHandler(.cancel)
-            return
-        }
-        if action.targetFrame?.isMainFrame == false || PanelAddress.sameOrigin(url, as: address) {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-            if action.navigationType == .linkActivated, PanelAddress.isHTTPS(url) {
-                UIApplication.shared.open(url)
-            } else if action.targetFrame?.isMainFrame == true {
-                finish(failed: true)
-            }
-        }
-    }
-
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if action.targetFrame == nil, let url = action.request.url, let address {
-            if PanelAddress.sameOrigin(url, as: address) {
-                webView.load(action.request)
-            } else if action.navigationType == .linkActivated, PanelAddress.isHTTPS(url) {
-                UIApplication.shared.open(url)
-            }
-        }
-        return nil
-    }
-
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        activeNavigation = navigation
-        failed = false
-        loading = true
-        progress = 0
-    }
-
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard navigation === activeNavigation else { return }
-        hasContent = true
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard navigation === activeNavigation else { return }
-        hasContent = true
-        finish(failed: false)
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handle(error, navigation: navigation)
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handle(error, navigation: navigation)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        hasContent = false
-        finish(failed: true)
-    }
-
-    private func handle(_ error: Error, navigation: WKNavigation?) {
-        guard navigation === activeNavigation else { return }
-        let error = error as NSError
-        let cancelled = error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled
-        finish(failed: !cancelled || !hasContent)
-    }
-
-    private func finish(failed: Bool) {
-        activeNavigation = nil
-        self.failed = failed
-        loading = false
-        canGoBack = webView.canGoBack
-        webView.scrollView.refreshControl?.endRefreshing()
     }
 }
