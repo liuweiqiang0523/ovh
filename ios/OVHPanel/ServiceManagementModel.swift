@@ -93,7 +93,12 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     @Published private(set) var secondaryDNS: SecondaryDNSState = .idle
-    private var secondaryDNSRead = UUID()
+    struct SecondaryDNSVisit: Identifiable, Equatable {
+        let id = UUID()
+        fileprivate let target: ServiceTarget
+    }
+
+    private var secondaryDNSVisit: SecondaryDNSVisit?
 
     enum InterventionHistoryState {
         case idle, loading, loaded(ServiceInterventionHistory), failed(PanelError)
@@ -164,6 +169,7 @@ final class ServiceManagementModel: ObservableObject {
         selection = UUID()
         selected = nil
         renewalPricing = .idle
+        secondaryDNSVisit = nil
         secondaryDNS = .idle
         interventionHistory = .idle
         detail = .init()
@@ -832,27 +838,34 @@ final class ServiceManagementModel: ObservableObject {
         }
     }
 
-    func clearSecondaryDNS(for target: ServiceTarget) {
-        guard selected == target else { return }
-        secondaryDNSRead = UUID()
+    func beginSecondaryDNS(for target: ServiceTarget) -> SecondaryDNSVisit? {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil else { return nil }
+        let visit = SecondaryDNSVisit(target: target)
+        secondaryDNSVisit = visit
+        secondaryDNS = .idle
+        return visit
+    }
+
+    func endSecondaryDNS(_ visit: SecondaryDNSVisit) {
+        guard secondaryDNSVisit == visit else { return }
+        secondaryDNSVisit = nil
         secondaryDNS = .idle
     }
 
-    func loadSecondaryDNS(_ target: ServiceTarget) async {
-        guard target.kind == .dedicated, selected == target, summary(target) != nil,
-              !Task.isCancelled, let api else { return }
+    func secondaryDNSState(for visit: SecondaryDNSVisit) -> SecondaryDNSState? {
+        secondaryDNSVisit == visit ? secondaryDNS : nil
+    }
+
+    func loadSecondaryDNS(_ visit: SecondaryDNSVisit) async {
+        // A queued entry, refresh or Retry must already own this exact sheet visit.
+        guard secondaryDNSVisit == visit, !Task.isCancelled, let api else { return }
         if case .loading = secondaryDNS { return }
-        let id = selection
-        let request = UUID()
-        secondaryDNSRead = request
         secondaryDNS = .loading
-        let result = await attempt { try await api.serviceSecondaryDNS(target, token: token) }
-        guard selection == id, secondaryDNSRead == request else { return }
-        if Task.isCancelled {
-            secondaryDNS = .idle
-            return
+        defer {
+            if secondaryDNSVisit == visit, case .loading = secondaryDNS { secondaryDNS = .idle }
         }
-        guard !expired(result) else { return }
+        let result = await attempt { try await api.serviceSecondaryDNS(visit.target, token: token) }
+        guard secondaryDNSVisit == visit, !Task.isCancelled, !expired(result) else { return }
         switch result {
         case .success(let dns): secondaryDNS = .loaded(dns)
         case .failure(let error): secondaryDNS = .failed(error)

@@ -92,44 +92,90 @@ func testSecondaryDNSSelection() async {
     model.connect(api, token: nil)
     await model.loadAccounts()
     let first = model.target(for: "ns-one.example.test")!
-    await model.loadSecondaryDNS(first)
+    expect(model.beginSecondaryDNS(for: first) == nil, "an unselected service cannot present DNS")
     await model.open(first)
-    expect(dnsCalls.isEmpty, "unselected reads and service entry do not fetch DNS")
+    expect(dnsCalls.isEmpty, "service entry does not fetch DNS")
+
+    // The main actor cannot start either queued Retry until this test suspends.
+    let dismissedVisit = model.beginSecondaryDNS(for: first)!
+    status = 500; payload = "{}"
+    await model.loadSecondaryDNS(dismissedVisit)
+    if case .failed(.http(500)) = model.secondaryDNS {} else { fatalError("expected a retryable DNS error") }
+    let beforeDismissedRetry = dnsCalls.count
+    status = 401; payload = #"{"code":"INVALID_SESSION"}"#
+    let dismissedRetry = Task { await model.loadSecondaryDNS(dismissedVisit) }
+    model.endSecondaryDNS(dismissedVisit)
+    await dismissedRetry.value
+    expect(dnsCalls.count == beforeDismissedRetry && expires.isEmpty, "Retry queued before dismissal sends no request and cannot expire the session")
+    expect(model.secondaryDNSState(for: dismissedVisit) == nil, "dismissed sheet owns no state")
+
+    let closingVisit = model.beginSecondaryDNS(for: first)!
+    status = 500; payload = "{}"
+    await model.loadSecondaryDNS(closingVisit)
+    let beforeReopenedRetry = dnsCalls.count
+    status = 401; payload = #"{"code":"INVALID_SESSION"}"#
+    let reopenedRetry = Task { await model.loadSecondaryDNS(closingVisit) }
+    model.endSecondaryDNS(closingVisit)
+    // Reopen for the exact same selection before the old task starts.
+    let currentVisit = model.beginSecondaryDNS(for: first)!
+    await reopenedRetry.value
+    expect(dnsCalls.count == beforeReopenedRetry && expires.isEmpty, "Retry queued by the previous visit sends no request after reopening")
+    model.endSecondaryDNS(closingVisit) // A late disappearance must not dismiss the replacement.
+
+    status = 500; payload = "{}"
+    await model.loadSecondaryDNS(currentVisit)
+    if case .failed(.http(500)) = model.secondaryDNS {} else { fatalError("expected failure before valid Retry") }
+    let beforeValidRetry = dnsCalls.count
+    status = 200; payload = #"{"success":true,"domains":[{"domain":"retried.example.test"}],"partial":false,"failedCount":0}"#
+    let validRetry = Task { await model.loadSecondaryDNS(currentVisit) }
+    await validRetry.value
+    expect(dnsCalls.count == beforeValidRetry + 1, "valid Retry sends one request")
+    if case .loaded(let dns) = model.secondaryDNS { expect(dns.domains.first?.domain == "retried.example.test", "valid Retry applies its result") }
+    else { fatalError("expected Retry to recover DNS") }
 
     suspend = true
     status = 401; payload = #"{"code":"INVALID_SESSION"}"#
-    let oldVisit = Task { await model.loadSecondaryDNS(first) }
+    let oldVisit = Task { await model.loadSecondaryDNS(currentVisit) }
     while blocked == nil { await Task.yield() }
     if case .loading = model.secondaryDNS {} else { fatalError("expected loading") }
-    model.clearSecondaryDNS(for: first)
+    let oldReply = blocked
+    blocked = nil
+    model.endSecondaryDNS(currentVisit)
+    let reopenedVisit = model.beginSecondaryDNS(for: first)!
+    suspend = true
     status = 200; payload = #"{"success":true,"domains":[{"domain":"current.example.test"}],"partial":false,"failedCount":0}"#
-    await model.loadSecondaryDNS(first)
-    blocked?.resume(); blocked = nil
+    let newRead = Task { await model.loadSecondaryDNS(reopenedVisit) }
+    while blocked == nil { await Task.yield() }
+    oldReply?.resume()
     await oldVisit.value
     expect(expires.isEmpty, "dismissed visit cannot expire a reopened page")
+    if case .loading = model.secondaryDNS {} else { fatalError("stale cleanup must not clear the reopened visit's loading state") }
+    blocked?.resume(); blocked = nil
+    await newRead.value
     if case .loaded(let dns) = model.secondaryDNS { expect(dns.domains.first?.domain == "current.example.test", "reopened page has its own results") }
     else { fatalError("expected reopened DNS page") }
 
     suspend = true
-    let previousAccount = Task { await model.loadSecondaryDNS(first) }
+    let previousAccount = Task { await model.loadSecondaryDNS(reopenedVisit) }
     while blocked == nil { await Task.yield() }
     await model.select(accountID: "b", kind: .dedicated)
     let second = model.target(for: first.name)!
     await model.open(second)
+    let secondVisit = model.beginSecondaryDNS(for: second)!
     payload = #"{"success":true,"domains":[],"partial":false,"failedCount":0}"#
-    await model.loadSecondaryDNS(second)
+    await model.loadSecondaryDNS(secondVisit)
     blocked?.resume(); blocked = nil
     await previousAccount.value
     if case .loaded(let dns) = model.secondaryDNS { expect(dns.domains.isEmpty, "late response for same service in another account cannot replace current data") }
     else { fatalError("expected complete empty result") }
 
     status = 500; payload = "{}"
-    await model.loadSecondaryDNS(second)
+    await model.loadSecondaryDNS(secondVisit)
     if case .failed(.http(500)) = model.secondaryDNS {} else { fatalError("read error is not empty") }
 
     suspend = true
     status = 401; payload = #"{"code":"INVALID_SESSION"}"#
-    let previousSession = Task { await model.loadSecondaryDNS(second) }
+    let previousSession = Task { await model.loadSecondaryDNS(secondVisit) }
     while blocked == nil { await Task.yield() }
     model.connect(api, token: "fresh-fixture-session")
     await model.loadAccounts()
@@ -140,8 +186,10 @@ func testSecondaryDNSSelection() async {
     expect(expires.isEmpty, "old session error is ignored after reconnect")
     if case .idle = model.secondaryDNS {} else { fatalError("reconnect resets DNS") }
 
-    await model.loadSecondaryDNS(second)
+    let freshVisit = model.beginSecondaryDNS(for: second)!
+    await model.loadSecondaryDNS(freshVisit)
     expect(expires == [.invalidSession] && model.selected == nil, "current panel session failure uses shared expiry")
-    expect(dnsCalls == ["account=a", "account=a", "account=a", "account=b", "account=b", "account=b", "account=b"], "only explicit page reads use exact account scope")
+    expect(dnsCalls == Array(repeating: "account=a", count: 7) + Array(repeating: "account=b", count: 4),
+           "only explicit page reads use exact account scope")
     print("Dedicated Secondary DNS selection fixtures passed")
 }

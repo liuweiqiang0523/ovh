@@ -94,7 +94,7 @@ struct ServiceManagementDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var page: Page = .overview
     @State private var presentingPricing = false
-    @State private var presentingSecondaryDNS = false
+    @State private var secondaryDNSVisit: ServiceManagementModel.SecondaryDNSVisit?
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
     @State private var editingAlias = false
@@ -192,13 +192,14 @@ struct ServiceManagementDetail: View {
         .onChange(of: presentingPricing) { presented in
             if !presented { model.clearRenewalPricing(for: target) }
         }
-        .sheet(isPresented: $presentingSecondaryDNS, onDismiss: {
-            model.clearSecondaryDNS(for: target)
-        }) { secondaryDNSDetail }
+        .sheet(item: secondaryDNSPresentation) { visit in
+            secondaryDNSDetail(visit)
+                .onDisappear { dismissSecondaryDNS(visit) }
+        }
         .onChange(of: model.selected) { selected in
             if selected != target {
                 presentingPricing = false
-                presentingSecondaryDNS = false
+                if let visit = secondaryDNSVisit { dismissSecondaryDNS(visit) }
             }
         }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
@@ -244,16 +245,29 @@ struct ServiceManagementDetail: View {
         }
     }
 
-    private var secondaryDNSDetail: some View {
+    private var secondaryDNSPresentation: Binding<ServiceManagementModel.SecondaryDNSVisit?> {
+        let presentedVisit = secondaryDNSVisit
+        return Binding(get: { secondaryDNSVisit }, set: { item in
+            // SwiftUI writes nil on interactive dismissal. Only end this presentation.
+            if item == nil, let presentedVisit { dismissSecondaryDNS(presentedVisit) }
+        })
+    }
+
+    private func dismissSecondaryDNS(_ visit: ServiceManagementModel.SecondaryDNSVisit) {
+        model.endSecondaryDNS(visit)
+        if secondaryDNSVisit == visit { secondaryDNSVisit = nil }
+    }
+
+    private func secondaryDNSDetail(_ visit: ServiceManagementModel.SecondaryDNSVisit) -> some View {
         NavigationStack {
             List {
-                if model.selected == target {
-                    switch model.secondaryDNS {
+                if let state = model.secondaryDNSState(for: visit) {
+                    switch state {
                     case .idle, .loading:
                         ProgressView("正在读取辅助 DNS…")
                     case .failed(let error):
                         Notice(text: "无法读取辅助 DNS。\(error.message)")
-                        Button("重试") { Task { await model.loadSecondaryDNS(target) } }
+                        Button("重试") { Task { await model.loadSecondaryDNS(visit) } }
                     case .loaded(let dns):
                         if dns.failedCount > 0 {
                             Notice(text: "\(dns.failedCount) 个域名的详情未能读取；下方仍显示已列出的域名。")
@@ -274,13 +288,12 @@ struct ServiceManagementDetail: View {
                 }
             }
             .navigationTitle("辅助 DNS · 只读")
-            .task { await model.loadSecondaryDNS(target) }
-            .refreshable { await model.loadSecondaryDNS(target) }
+            .task { await model.loadSecondaryDNS(visit) }
+            .refreshable { await model.loadSecondaryDNS(visit) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
-                        model.clearSecondaryDNS(for: target)
-                        presentingSecondaryDNS = false
+                        dismissSecondaryDNS(visit)
                     }
                 }
             }
@@ -618,8 +631,7 @@ struct ServiceManagementDetail: View {
                 fact("主 IP", row.ip, sensitive: true)
                 fact("反向 DNS", row.reverse, sensitive: true)
                 Button {
-                    model.clearSecondaryDNS(for: target)
-                    presentingSecondaryDNS = true
+                    secondaryDNSVisit = model.beginSecondaryDNS(for: target)
                 } label: {
                     Label("辅助 DNS · 只读", systemImage: "globe")
                 }
