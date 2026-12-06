@@ -73,6 +73,9 @@ final class DashboardModel: ObservableObject {
     private(set) lazy var management = ServiceManagementModel(receiptStorage: receiptStorage) { [weak self] error in
         _ = self?.invalidateSession(for: error)
     }
+    private(set) lazy var support = SupportModel { [weak self] error in
+        _ = self?.invalidateSession(for: error)
+    }
     @Published private(set) var history = DashboardSection<[PurchaseRecord]>()
     @Published private(set) var orders = DashboardSection<OrderList>()
     @Published private(set) var ordersAccountID: String?
@@ -110,6 +113,7 @@ final class DashboardModel: ObservableObject {
             else if status.authEnabled { access = .loginRequired }
             else {
                 management.connect(api, token: nil)
+                support.connect(api, token: nil)
                 access = .ready
                 await refresh()
             }
@@ -129,6 +133,7 @@ final class DashboardModel: ObservableObject {
         case .success(let token):
             self.token = token
             management.connect(api, token: token)
+            support.connect(api, token: token)
             access = .ready
             await refresh()
         case .failure(.setupRequired): access = .setupRequired
@@ -489,6 +494,7 @@ final class DashboardModel: ObservableObject {
 
     private func resetSession() {
         management.reset()
+        support.disconnect()
         sessionID = UUID()
         approvalID = nil
         isChangingQueue = false

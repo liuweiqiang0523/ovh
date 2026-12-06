@@ -63,6 +63,9 @@ struct HomeScreen: View {
                 }
             case .ready:
                 Section("快捷操作") {
+                    NavigationLink { SupportScreen(model: model.support) } label: {
+                        Label("OVH 支持工单", systemImage: "lifepreserver")
+                    }
                     NavigationLink { QueueCreateScreen(model: model) } label: {
                         Label("创建抢购任务", systemImage: "plus.circle")
                     }
