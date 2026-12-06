@@ -181,6 +181,53 @@ final class ServiceManagementModel: ObservableObject {
         }
     }
 
+    struct VPSOptionsVisit: Identifiable, Equatable {
+        let id = UUID()
+        fileprivate let target: ServiceTarget
+    }
+
+    enum VPSOptionsState {
+        case idle, loading, loaded(VPSOptions), failed(PanelError)
+    }
+
+    private var vpsOptionsVisit: VPSOptionsVisit?
+    @Published private var vpsOptions: VPSOptionsState = .idle
+
+    func beginVPSOptions(for target: ServiceTarget) -> VPSOptionsVisit? {
+        guard target.kind == .vps, selected == target, summary(target) != nil else { return nil }
+        let visit = VPSOptionsVisit(target: target)
+        vpsOptionsVisit = visit
+        vpsOptions = .idle
+        return visit
+    }
+
+    func endVPSOptions(_ visit: VPSOptionsVisit) {
+        guard vpsOptionsVisit == visit else { return }
+        vpsOptionsVisit = nil
+        vpsOptions = .idle
+    }
+
+    func vpsOptionsState(for visit: VPSOptionsVisit) -> VPSOptionsState? {
+        vpsOptionsVisit == visit ? vpsOptions : nil
+    }
+
+    func loadVPSOptions(_ visit: VPSOptionsVisit) async {
+        guard vpsOptionsVisit == visit, !Task.isCancelled, let api else { return }
+        if case .loading = vpsOptions { return }
+        vpsOptions = .loading
+        defer {
+            if vpsOptionsVisit == visit, case .loading = vpsOptions { vpsOptions = .idle }
+        }
+        let token = self.token
+        let result = await attempt { try await api.vpsOptions(visit.target, token: token) }
+        // Selection/session resets and dismissal all invalidate the exact visit before expiry or publication.
+        guard vpsOptionsVisit == visit, !Task.isCancelled, !expired(result) else { return }
+        switch result {
+        case .success(let value): vpsOptions = .loaded(value)
+        case .failure(let error): vpsOptions = .failed(error)
+        }
+    }
+
     enum SecondaryDNSState {
         case idle, loading, loaded(ServiceSecondaryDNS), failed(PanelError)
     }
@@ -266,6 +313,8 @@ final class ServiceManagementModel: ObservableObject {
         burst = .idle
         virtualInterfacesVisit = nil
         virtualInterfaces = .idle
+        vpsOptionsVisit = nil
+        vpsOptions = .idle
         secondaryDNSVisit = nil
         secondaryDNS = .idle
         interventionHistory = .idle

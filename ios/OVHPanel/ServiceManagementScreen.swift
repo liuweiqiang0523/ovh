@@ -96,6 +96,7 @@ struct ServiceManagementDetail: View {
     @State private var presentingPricing = false
     @State private var burstVisit: ServiceManagementModel.BurstVisit?
     @State private var virtualInterfacesVisit: ServiceManagementModel.VirtualInterfacesVisit?
+    @State private var vpsOptionsVisit: ServiceManagementModel.VPSOptionsVisit?
     @State private var secondaryDNSVisit: ServiceManagementModel.SecondaryDNSVisit?
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
@@ -206,12 +207,17 @@ struct ServiceManagementDetail: View {
             secondaryDNSDetail(visit)
                 .onDisappear { dismissSecondaryDNS(visit) }
         }
+        .sheet(item: vpsOptionsPresentation) { visit in
+            vpsOptionsDetail(visit)
+                .onDisappear { dismissVPSOptions(visit) }
+        }
         .onChange(of: model.selected) { selected in
             if selected != target {
                 presentingPricing = false
                 if let visit = burstVisit { dismissBurst(visit) }
                 if let visit = virtualInterfacesVisit { dismissVirtualInterfaces(visit) }
                 if let visit = secondaryDNSVisit { dismissSecondaryDNS(visit) }
+                if let visit = vpsOptionsVisit { dismissVPSOptions(visit) }
             }
         }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
@@ -351,6 +357,62 @@ struct ServiceManagementDetail: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismissVirtualInterfaces(visit) }
+                }
+            }
+        }
+    }
+
+    private var vpsOptionsPresentation: Binding<ServiceManagementModel.VPSOptionsVisit?> {
+        let presentedVisit = vpsOptionsVisit
+        return Binding(get: { vpsOptionsVisit }, set: { item in
+            if item == nil, let presentedVisit { dismissVPSOptions(presentedVisit) }
+        })
+    }
+
+    private func dismissVPSOptions(_ visit: ServiceManagementModel.VPSOptionsVisit) {
+        model.endVPSOptions(visit)
+        if vpsOptionsVisit == visit { vpsOptionsVisit = nil }
+    }
+
+    private func vpsOptionsDetail(_ visit: ServiceManagementModel.VPSOptionsVisit) -> some View {
+        NavigationStack {
+            List {
+                if let state = model.vpsOptionsState(for: visit) {
+                    Section {
+                        switch state {
+                        case .idle, .loading:
+                            ProgressView("正在读取 VPS 附加选项…")
+                        case .failed(let error):
+                            Notice(text: error.message)
+                            Button("重试") { Task { await model.loadVPSOptions(visit) } }
+                        case .loaded(let options):
+                            if options.rows.isEmpty { Text("此 VPS 未返回附加选项。") }
+                            if options.hasUnknownDetails {
+                                Notice(text: "部分选项的状态或管理接口信息未知。选项仍列在下方。")
+                            }
+                            ForEach(Array(options.rows.enumerated()), id: \.offset) { index, row in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: "\(index + 1). \(row.displayOption(privacy))").font(.headline)
+                                    LabeledContent("状态", value: row.displayState(privacy) ?? "未知")
+                                    if row.manageEndpointsAvailable == false {
+                                        Notice(text: row.isUSRestriction ? "此选项在美区没有专用管理接口。" : "面板报告此选项没有专用管理接口。")
+                                    } else if row.manageEndpointsAvailable == nil {
+                                        Text("管理接口：未知").font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    } footer: {
+                        Text("此处仅查看选项，不能购买、退订或修改设置。退订请前往 OVHcloud 控制台。")
+                    }
+                }
+            }
+            .navigationTitle("VPS 附加选项")
+            .task { await model.loadVPSOptions(visit) }
+            .refreshable { await model.loadVPSOptions(visit) }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismissVPSOptions(visit) }
                 }
             }
         }
@@ -937,6 +999,14 @@ struct ServiceManagementDetail: View {
             }
         } else {
             Section("启动状态") { fact("启动模式", row.netbootMode) }
+            Section("附加服务") {
+                Button {
+                    vpsOptionsVisit = model.beginVPSOptions(for: target)
+                } label: {
+                    Label("VPS 附加选项 · 只读", systemImage: "list.bullet")
+                }
+                .disabled(model.selected != target)
+            }
         }
         SnapshotSection(title: "最近任务", data: model.detail.tasks, loading: model.isLoadingManagement) { data in
             if let failed = data.failed, failed > 0 { Notice(text: "\(failed) 条任务详情读取失败。") }

@@ -382,6 +382,41 @@ struct ServiceVirtualInterfaces: Decodable {
     }
 }
 
+struct VPSOptions: Decodable {
+    struct Row: Decodable {
+        let option: String
+        let state: String?
+        let manageEndpointsAvailable: Bool?
+        let isUSRestriction: Bool
+
+        private enum Keys: CodingKey { case option, state, manageEndpointsAvailable, region }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            option = try fields.decode(String.self, forKey: .option)
+            guard !option.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PanelError.invalidResponse }
+            let reportedState = try? fields.decode(String.self, forKey: .state)
+            state = reportedState.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            manageEndpointsAvailable = try? fields.decode(Bool.self, forKey: .manageEndpointsAvailable)
+            isUSRestriction = manageEndpointsAvailable == false && (try? fields.decode(String.self, forKey: .region)) == "US"
+        }
+
+        @MainActor func displayOption(_ privacy: NetworkPrivacy) -> String { privacy.identifier(option) ?? "—" }
+        @MainActor func displayState(_ privacy: NetworkPrivacy) -> String? { privacy.identifier(state) }
+    }
+
+    let rows: [Row]
+    var hasUnknownDetails: Bool { rows.contains { $0.state == nil || $0.manageEndpointsAvailable == nil } }
+
+    private enum Keys: CodingKey { case options }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        rows = try fields.decode([Row].self, forKey: .options)
+        guard Set(rows.map { Data($0.option.utf8) }).count == rows.count else { throw PanelError.invalidResponse }
+    }
+}
+
 struct ServiceSecondaryDNS: Decodable {
     struct Domain: Decodable {
         let domain: String
@@ -1001,6 +1036,14 @@ extension PanelAPI {
         // The list and each wave of up to ten upstream detail GETs have separate timeouts.
         let result: ServiceEnvelope<ServiceVirtualInterfaces> = try await send(
             servicePath(target, "virtual-network-interface"), token: token, query: scope(target.accountID), timeout: 130)
+        return result.value
+    }
+
+    func vpsOptions(_ target: ServiceTarget, token: String?) async throws -> VPSOptions {
+        guard target.kind == .vps else { throw PanelError.invalidResponse }
+        // Allow a 60-second list GET plus one wave of up to eight detail GETs.
+        let result: ServiceEnvelope<VPSOptions> = try await send(
+            servicePath(target, "options"), token: token, query: scope(target.accountID), timeout: 130)
         return result.value
     }
 
