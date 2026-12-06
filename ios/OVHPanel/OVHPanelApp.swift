@@ -30,7 +30,14 @@ private struct PanelView: View {
             NavigationStack {
                 HomeScreen(model: model, address: address, settings: { tab = .settings },
                            stock: { tab = .stock }, queue: { tab = .queue }, monitoring: { tab = .monitoring })
+                    .navigationDestination(for: ManagementRoute.self) { _ in
+                        ServiceManagementScreen(model: model.management).id(model.sessionID)
+                    }
+                    .navigationDestination(for: ServiceTarget.self) { target in
+                        ServiceManagementDetail(model: model.management, target: target).id(model.sessionID)
+                    }
             }
+            .id(model.sessionID)
             .tabItem { Label("首页", systemImage: "house") }.tag(Tab.home)
             NavigationStack {
                 StockScreen(model: model, goHome: { tab = .home })

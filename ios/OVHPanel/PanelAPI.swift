@@ -129,6 +129,7 @@ struct PanelAccount: Decodable, Identifiable {
     let id: String
     let name: String
     let zone: String
+    var isDefault: Bool? = nil
     var label: String { "\(name) · \(zone) · \(id)" }
 }
 
@@ -374,7 +375,94 @@ struct PanelAPI {
         guard result.status == "success" else { throw PanelError.invalidResponse }
     }
 
-    private func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
+    func logs(_ token: String?) async throws -> [PanelLog] {
+        let rows: [PanelLog] = try await send("/api/logs", token: token)
+        guard Set(rows.map(\.id)).count == rows.count else { throw PanelError.invalidResponse }
+        return rows
+    }
+
+    func vpsStatus(_ token: String?) async throws -> MonitorStatus {
+        try await send("/api/vps-monitor/status", token: token)
+    }
+
+    func vpsSubscriptions(_ token: String?) async throws -> [VPSSubscription] {
+        let rows: [VPSSubscription] = try await send("/api/vps-monitor/subscriptions", token: token)
+        guard Set(rows.map(\.id)).count == rows.count else { throw PanelError.invalidResponse }
+        return rows
+    }
+
+    private struct VPSCatalog: Decodable { let subsidiary: String; let models: [VPSModel] }
+    func vpsModels(_ subsidiary: String, token: String?) async throws -> [VPSModel] {
+        guard VPSConfig.region(subsidiary) != nil else { throw PanelError.invalidResponse }
+        let catalog: VPSCatalog = try await send("/api/vps-monitor/models", token: token,
+            query: [URLQueryItem(name: "subsidiary", value: subsidiary)])
+        guard catalog.subsidiary == subsidiary, Set(catalog.models.map(\.id)).count == catalog.models.count else {
+            throw PanelError.invalidResponse
+        }
+        return catalog.models
+    }
+
+    func vpsHistory(_ id: String, token: String?) async throws -> [VPSHistory] {
+        guard QueueAction.allowsID(id) else { throw PanelError.invalidResponse }
+        return try await send("/api/vps-monitor/subscriptions/\(id)/history", token: token)
+    }
+
+    private struct VPSCheckBody: Encodable { let ovhSubsidiary: String }
+    func checkVPS(plan: String, subsidiary: String, token: String?) async throws -> VPSCheck {
+        guard QueueAction.allowsID(plan), let region = VPSConfig.region(subsidiary) else { throw PanelError.invalidResponse }
+        let result: VPSCheck = try await send("/api/vps-monitor/check/\(plan)", token: token,
+            body: JSONEncoder().encode(VPSCheckBody(ovhSubsidiary: subsidiary)))
+        guard result.status == "success", result.ovhSubsidiary == subsidiary, result.region == region else {
+            throw PanelError.invalidResponse
+        }
+        return result
+    }
+
+    private struct VPSInterval: Encodable { let interval: Int }
+    private struct VPSCreate: Encodable {
+        let planCode: String
+        let config: VPSConfig
+        func encode(to encoder: Encoder) throws {
+            try config.encode(to: encoder)
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(planCode, forKey: .planCode)
+        }
+        enum CodingKeys: String, CodingKey { case planCode }
+    }
+
+    func changeWatch(_ change: WatchChange, token: String?) async throws -> Bool {
+        let result: QueueReceipt
+        switch change {
+        case .clearLogs: result = try await send("/api/logs", token: token, method: "DELETE")
+        case .clearVPS: result = try await send("/api/vps-monitor/subscriptions/clear", token: token, method: "DELETE")
+        case .deleteVPS(let id):
+            guard QueueAction.allowsID(id) else { throw PanelError.invalidResponse }
+            result = try await send("/api/vps-monitor/subscriptions/\(id)", token: token, method: "DELETE")
+        case .vpsRunning(let running):
+            result = try await send("/api/vps-monitor/\(running ? "start" : "stop")", token: token, method: "POST")
+            if running && result.status == "info" { return false }
+        case .vpsInterval(let seconds):
+            guard VPSConfig.intervalValid(seconds) else { throw PanelError.invalidResponse }
+            result = try await send("/api/vps-monitor/interval", token: token, method: "PUT",
+                body: JSONEncoder().encode(VPSInterval(interval: seconds)))
+        case .saveVPS(let id, let plan, let config):
+            guard config.valid, QueueAction.allowsID(plan) else { throw PanelError.invalidResponse }
+            if let id {
+                guard QueueAction.allowsID(id) else { throw PanelError.invalidResponse }
+                result = try await send("/api/vps-monitor/subscriptions/\(id)", token: token, method: "PUT",
+                    body: JSONEncoder().encode(config))
+            } else {
+                result = try await send("/api/vps-monitor/subscriptions", token: token,
+                    body: JSONEncoder().encode(VPSCreate(planCode: plan, config: config)))
+                if result.status == "warning" { return true }
+            }
+        case .checkVPS: throw PanelError.invalidResponse // Probe result is handled separately.
+        }
+        guard result.status == "success" else { throw PanelError.invalidResponse }
+        return false
+    }
+
+    func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
                                     query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse) -> Void)? = nil) async throws -> T {
         // The web client uses origin-root /api even when its entry URL contains a path.
         guard PanelAddress.isHTTPS(address), var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else {

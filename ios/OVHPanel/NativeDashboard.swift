@@ -63,6 +63,9 @@ struct HomeScreen: View {
                 }
             case .ready:
                 Section {
+                    NavigationLink(value: ManagementRoute.services) {
+                        Label("服务器管理", systemImage: "server.rack")
+                    }
                     shortcut("库存", icon: "shippingbox", value: summary(model.catalog) { "\($0.servers.count) 种机型" }, action: stock)
                     shortcut("队列", icon: "list.bullet.rectangle", value: summary(model.queue) { "\($0.count) 项任务" }, action: queue)
                     shortcut("监控", icon: "waveform.path", value: summary(model.monitor) { $0.running ? "运行中" : "已停止" }, action: monitoring)
@@ -187,6 +190,10 @@ struct MonitoringScreen: View {
         List {
             if model.access != .ready { AccessRow(goHome: goHome) }
             else {
+                Section("运行与诊断") {
+                    NavigationLink { VPSMonitorScreen(model: model) } label: { Label("VPS 监控", systemImage: "waveform.path") }
+                    NavigationLink { LogsScreen(model: model) } label: { Label("日志", systemImage: "doc.text") }
+                }
                 SnapshotSection(title: "监控引擎", data: model.monitor, loading: model.isRefreshing) { status in
                     Label(status.running ? "运行中" : "已停止", systemImage: status.running ? "waveform.path" : "stop.circle")
                     LabeledContent("检查间隔", value: "\(status.checkInterval) 秒")

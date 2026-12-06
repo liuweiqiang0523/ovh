@@ -1,0 +1,340 @@
+import SwiftUI
+
+enum ManagementRoute: Hashable { case services }
+
+@MainActor
+struct ServiceManagementScreen: View {
+    @ObservedObject var model: ServiceManagementModel
+    @AppStorage("serviceManagementHideNetwork") private var hidden = false
+    @State private var search = ""
+
+    var body: some View {
+        List {
+            SnapshotSection(title: "OVH 账户", data: model.accounts, loading: model.isLoadingAccounts) { accounts in
+                let available = accounts.filter { QueueAction.allowsID($0.id) }
+                if available.isEmpty { Text("没有可用的 OVH 账户。请在网页控制台配置账户。") }
+                else {
+                    Menu {
+                        ForEach(available) { account in
+                            Button {
+                                Task { await model.select(accountID: account.id, kind: model.kind) }
+                            } label: {
+                                if account.id == model.accountID { Label(account.label, systemImage: "checkmark") }
+                                else { Text(account.label) }
+                            }
+                        }
+                    } label: {
+                        Label(available.first { $0.id == model.accountID }?.label ?? "选择账户", systemImage: "person.crop.circle")
+                    }
+                    .disabled(model.accounts.error != nil || model.isWriting)
+                }
+            }
+            if let accountID = model.accountID {
+                Section {
+                    Picker("服务类型", selection: Binding(get: { model.kind }, set: { kind in
+                        Task { await model.select(accountID: accountID, kind: kind) }
+                    })) {
+                        ForEach(ServiceKind.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(model.accounts.error != nil || model.isWriting)
+                    Toggle("隐藏服务名称与网络信息", isOn: $hidden)
+                }
+                SnapshotSection(title: model.kind.title, data: model.services, loading: model.isLoadingList) { rows in
+                    if model.aliases.error != nil { Notice(text: "未能刷新面板别名。") }
+                    let matching = rows.enumerated().filter { _, row in
+                        search.isEmpty || [row.zone, row.datacenter, row.model, row.commercialRange,
+                                           hidden ? nil : row.serviceName, hidden ? nil : model.displayName(row), hidden ? nil : row.ip]
+                            .compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(search) }
+                    }
+                    if rows.isEmpty { Text("此账户下没有该类型的服务。") }
+                    else if matching.isEmpty { Text("没有匹配的服务。") }
+                    ForEach(matching, id: \.element.id) { index, row in
+                        if let target = model.target(for: row.id) {
+                            NavigationLink(value: target) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(hidden ? "\(model.kind.title) \(index + 1)" : model.displayName(row)).font(.headline)
+                                    let subtitle = [row.commercialRange ?? row.model, row.datacenter ?? row.zone, row.state]
+                                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                                    if !subtitle.isEmpty { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+                                    if row.error != nil { Notice(text: "部分服务信息未能读取。") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("服务器管理")
+        .searchable(text: $search, prompt: "搜索服务、机型或机房")
+        .task { if model.accounts.value == nil { await model.loadAccounts() } }
+        .refreshable { await model.loadAccounts() }
+        .toolbar {
+            ToolbarItem {
+                Button { Task { await model.loadAccounts() } } label: {
+                    Label("刷新服务列表", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.isLoadingAccounts || model.isLoadingList || model.isWriting)
+            }
+        }
+    }
+}
+
+@MainActor
+struct ServiceManagementDetail: View {
+    private enum Page: String, CaseIterable { case overview = "概览", network = "网络", operations = "操作" }
+    @ObservedObject var model: ServiceManagementModel
+    let target: ServiceTarget
+    @AppStorage("serviceManagementHideNetwork") private var hidden = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var page: Page = .overview
+    @State private var approval: ServiceManagementModel.Approval?
+    @State private var aliasDraft = ""
+    @State private var editingAlias = false
+
+    var body: some View {
+        List {
+            if let row = model.summary(target) {
+                Section {
+                    fact("服务", hidden ? "已隐藏" : row.id)
+                    fact("账户", model.accounts.value?.first { $0.id == target.accountID }?.label)
+                    if row.error != nil { Notice(text: "列表未能读取该服务的完整信息。") }
+                    if model.services.error != nil { Notice(text: "服务列表未刷新，显示上次结果。") }
+                    Picker("详情", selection: $page) {
+                        ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                switch page {
+                case .overview: overview(row)
+                case .network: network(row)
+                case .operations: operations(row)
+                }
+            } else { Notice(text: "此服务不在当前账户的列表中。") }
+        }
+        .navigationTitle(hidden ? target.kind.title : model.summary(target).map(model.displayName) ?? target.kind.title)
+        .task(id: target) { await model.open(target) }
+        .onDisappear { dismissApproval(); model.close(target) }
+        .onChange(of: scenePhase) { phase in if phase != .active { dismissApproval() } }
+        .refreshable { await model.refresh(target) }
+        .toolbar {
+            ToolbarItem {
+                Button { Task { await model.refresh(target) } } label: {
+                    Label("刷新服务详情", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.isLoadingDetail || model.isLoadingList || model.isWriting)
+            }
+        }
+        .alert("编辑面板别名", isPresented: $editingAlias) {
+            TextField("别名", text: $aliasDraft)
+            Button("取消", role: .cancel) {}
+            Button("查看变更") {
+                // Present the confirmation after the editor has closed.
+                let requested = aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { @MainActor in
+                    await Task.yield()
+                    guard model.selected == target, scenePhase == .active else { return }
+                    approval = model.prepare(.alias(requested))
+                }
+            }.disabled(!model.allows(.alias(aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines))))
+        } message: { Text("留空可清除别名。最多 64 个字符，不会修改主机名。") }
+        .sheet(item: $approval) { reviewed in
+            NavigationStack {
+                Form {
+                    Section("操作对象") {
+                        fact("账户", reviewed.accountLabel)
+                        fact("服务类型", reviewed.target.kind.title)
+                        fact("服务", reviewed.target.name)
+                    }
+                    Section {
+                        Text(reviewed.action.effect)
+                        Button("确认：\(reviewed.action.title)") {
+                            approval = nil
+                            Task { await model.confirm(reviewed) }
+                        }
+                        .panelPrimaryAction()
+                        .disabled(!model.allows(reviewed.action))
+                    }
+                }
+                .navigationTitle(reviewed.action.title)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消", action: dismissApproval) }
+                }
+            }
+            .interactiveDismissDisabled()
+        }
+    }
+
+    private func dismissApproval() {
+        if let approval { model.cancel(approval) }
+        approval = nil
+    }
+
+    @ViewBuilder private func overview(_ row: ManagedService) -> some View {
+        Section("规格与位置") {
+            fact("机型", row.commercialRange ?? row.model)
+            fact("机房 / 区域", row.datacenter ?? row.zone)
+            if target.kind == .dedicated {
+                fact("机柜", row.rack)
+                fact("操作系统", row.os)
+            } else {
+                fact("集群", row.cluster, sensitive: true)
+                fact("处理器", positive(row.vcore, "vCPU"))
+                fact("内存", positive(row.memoryMB, "MB"))
+                fact("磁盘", positive(row.diskGB, "GB"))
+            }
+        }
+        if target.kind == .dedicated {
+            SnapshotSection(title: "硬件", data: model.detail.hardware, loading: model.isLoadingDetail) { hardware in
+                fact("处理器", hardware.processorName)
+                fact("架构", hardware.processorArchitecture)
+                fact("处理器数量", positive(hardware.numberOfProcessors, nil))
+                fact("每颗 CPU 核心 / 线程", [positive(hardware.coresPerProcessor, nil), positive(hardware.threadsPerProcessor, nil)].map { $0 ?? "—" }.joined(separator: " / "))
+                fact("内存", hardware.memorySize?.text)
+                fact("主板", hardware.motherboard)
+                fact("外形规格", hardware.formFactor)
+                ForEach(Array((hardware.diskGroups ?? []).enumerated()), id: \.offset) { index, disk in
+                    fact("磁盘组 \(index + 1)", [positive(disk.numberOfDisks, "×"), disk.diskType, disk.diskSize?.text].compactMap { $0 }.joined(separator: " "))
+                }
+            }
+        } else {
+            SnapshotSection(title: "操作系统", data: model.detail.os, loading: model.isLoadingDetail) { os in fact("当前镜像", os.currentOS?.name) }
+        }
+        SnapshotSection(title: "账单信息", data: model.detail.billing, loading: model.isLoadingDetail) { billing in
+            fact("状态", billing.status)
+            fact("开通", billing.creation)
+            fact("到期", billing.expiration)
+            fact("自动续费", billing.renewalType.map { $0 ? "开启" : "关闭" })
+            if billing.terminationStateUnknown == true { Notice(text: "未能验证终止状态。") }
+            else if billing.terminationScheduled == true {
+                fact("已安排终止", billing.terminationAction)
+                fact("终止日期", billing.terminationDate)
+            }
+        }
+    }
+
+    @ViewBuilder private func network(_ row: ManagedService) -> some View {
+        if target.kind == .dedicated {
+            Section("主网络") {
+                fact("主 IP", row.ip, sensitive: true)
+                fact("反向 DNS", row.reverse, sensitive: true)
+            }
+        }
+        SnapshotSection(title: "IP 地址", data: model.detail.ips, loading: model.isLoadingDetail) { addresses in
+            if addresses.isEmpty { Text("没有返回 IP 地址。") }
+            ForEach(Array(addresses.enumerated()), id: \.offset) { _, ip in
+                DisclosureGroup(hidden ? "地址已隐藏" : (ip.address ?? "—")) {
+                    fact("类型", ip.type)
+                    if target.kind == .vps {
+                        fact("版本", ip.version)
+                        fact("反向 DNS", ip.reverse, sensitive: true)
+                        fact("网关", ip.gateway, sensitive: true)
+                        fact("MAC", ip.macAddress, sensitive: true)
+                        fact("地区", ip.geolocation)
+                    } else {
+                        fact("路由目标", ip.routedTo, sensitive: true)
+                        if ip.type == "unknown" { Notice(text: "未返回该地址的详细信息。") }
+                    }
+                }
+            }
+        }
+        if target.kind == .dedicated {
+            SnapshotSection(title: "物理网卡", data: model.detail.interfaces, loading: model.isLoadingDetail) { data in
+                if let failed = data.failedCount, failed > 0 { Notice(text: "\(failed) 张网卡详情读取失败。") }
+                if data.interfaces.isEmpty { Text("未返回网卡信息。") }
+                ForEach(Array(data.interfaces.enumerated()), id: \.offset) { _, nic in
+                    fact("MAC", nic.mac, sensitive: true)
+                    fact("链路类型", nic.linkType)
+                    if nic._detailError == nil { fact("虚拟接口", nic.virtualNetworkInterface, sensitive: true) }
+                }
+            }
+            SnapshotSection(title: "网络规格", data: model.detail.network, loading: model.isLoadingDetail) { data in
+                fact("端口速率", data.connection?.text)
+                fact("带宽类型", data.bandwidth?.type)
+                fact("出站带宽", data.bandwidth?.OvhToInternet?.text)
+                fact("入站带宽", data.bandwidth?.InternetToOvh?.text)
+                fact("OVH 内部带宽", data.bandwidth?.OvhToOvh?.text)
+                if let route = data.routing?.ipv4 { routing("IPv4", route) }
+                if let route = data.routing?.ipv6 { routing("IPv6", route) }
+            }
+        }
+    }
+
+    @ViewBuilder private func routing(_ family: String, _ route: ServiceNetwork.Route) -> some View {
+        DisclosureGroup("\(family) 路由") {
+            fact("IP", route.ip, sensitive: true)
+            fact("网关", route.gateway, sensitive: true)
+            fact("网段", route.network, sensitive: true)
+        }
+    }
+
+    @ViewBuilder private func operations(_ row: ManagedService) -> some View {
+        Section("管理操作") {
+            if model.isWriting { ProgressView("正在提交并读取服务状态…") }
+            if let notice = model.notice {
+                switch notice {
+                case .accepted: Text("面板已受理请求。请以读取到的服务状态和任务记录为准。")
+                case .uncertain(let error): Notice(text: "未能确认结果。请先核对状态，不要重复提交。\(error.message)")
+                }
+            }
+            fact("OVH 状态", row.state)
+            if target.kind == .vps {
+                fact("启动模式", row.netbootMode)
+                fact("锁定状态", row.lockStatus)
+                actionButton(.start)
+                actionButton(.stop)
+            }
+            actionButton(.reboot)
+            Text("只有服务状态允许操作时才可提交。电源操作可能中断服务。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if !hidden {
+                Button("编辑面板别名…") {
+                    aliasDraft = model.aliases.value?[target.name] ?? ""
+                    editingAlias = true
+                }
+                .disabled(model.aliases.value == nil || model.aliases.error != nil || model.isWriting || model.isLoadingList || model.isLoadingDetail)
+            }
+        }
+        if target.kind == .dedicated {
+            SnapshotSection(title: "电源与启动状态", data: model.detail.boot, loading: model.isLoadingDetail) { boot in
+                fact("电源状态", boot.powerState)
+                fact("配置的启动模式", boot.bootType)
+                fact("启动配置生效状态", boot.effect)
+                fact("最近重启任务状态", boot.reboot?.status)
+            }
+            SnapshotSection(title: "OVH 监控", data: model.detail.monitoring, loading: model.isLoadingDetail) { enabled in
+                fact("状态", enabled ? "开启" : "关闭")
+                actionButton(.monitoring(!enabled))
+            }
+        }
+        SnapshotSection(title: "最近任务", data: model.detail.tasks, loading: model.isLoadingDetail) { data in
+            if let failed = data.failed, failed > 0 { Notice(text: "\(failed) 条任务详情读取失败。") }
+            if data.tasks.isEmpty { Text("未返回任务记录。") }
+            ForEach(Array(data.tasks.reversed().enumerated()), id: \.offset) { _, task in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(task.operation ?? "任务") · #\(task.identifier)")
+                    Text(task.error == nil ? [task.status, task.date].compactMap { $0 }.joined(separator: " · ") : "任务详情读取失败")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func actionButton(_ action: ServiceAction) -> some View {
+        Button("\(action.title)…") {
+            guard model.selected == target, scenePhase == .active else { return }
+            approval = model.prepare(action)
+        }
+        .disabled(model.selected != target || !model.allows(action))
+    }
+
+    private func fact(_ label: String, _ value: String?, sensitive: Bool = false) -> some View {
+        let presented = value.flatMap { $0.isEmpty || $0 == "N/A" ? nil : $0 } ?? "—"
+        return LabeledContent(label, value: sensitive && hidden && presented != "—" ? "已隐藏" : presented)
+    }
+
+    private func positive(_ number: Int?, _ unit: String?) -> String? {
+        guard let number, number > 0 else { return nil }
+        return unit.map { "\(number) \($0)" } ?? String(number)
+    }
+}
