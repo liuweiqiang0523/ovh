@@ -95,6 +95,7 @@ struct ServiceManagementDetail: View {
     @State private var page: Page = .overview
     @State private var presentingPricing = false
     @State private var burstVisit: ServiceManagementModel.BurstVisit?
+    @State private var virtualInterfacesVisit: ServiceManagementModel.VirtualInterfacesVisit?
     @State private var secondaryDNSVisit: ServiceManagementModel.SecondaryDNSVisit?
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
@@ -197,6 +198,10 @@ struct ServiceManagementDetail: View {
             burstDetail(visit)
                 .onDisappear { dismissBurst(visit) }
         }
+        .sheet(item: virtualInterfacesPresentation) { visit in
+            virtualInterfacesDetail(visit)
+                .onDisappear { dismissVirtualInterfaces(visit) }
+        }
         .sheet(item: secondaryDNSPresentation) { visit in
             secondaryDNSDetail(visit)
                 .onDisappear { dismissSecondaryDNS(visit) }
@@ -205,6 +210,7 @@ struct ServiceManagementDetail: View {
             if selected != target {
                 presentingPricing = false
                 if let visit = burstVisit { dismissBurst(visit) }
+                if let visit = virtualInterfacesVisit { dismissVirtualInterfaces(visit) }
                 if let visit = secondaryDNSVisit { dismissSecondaryDNS(visit) }
             }
         }
@@ -298,6 +304,53 @@ struct ServiceManagementDetail: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("刷新") { Task { await model.loadBurst(visit) } }
+                }
+            }
+        }
+    }
+
+    private var virtualInterfacesPresentation: Binding<ServiceManagementModel.VirtualInterfacesVisit?> {
+        let presentedVisit = virtualInterfacesVisit
+        return Binding(get: { virtualInterfacesVisit }, set: { item in
+            if item == nil, let presentedVisit { dismissVirtualInterfaces(presentedVisit) }
+        })
+    }
+
+    private func dismissVirtualInterfaces(_ visit: ServiceManagementModel.VirtualInterfacesVisit) {
+        model.endVirtualInterfaces(visit)
+        if virtualInterfacesVisit == visit { virtualInterfacesVisit = nil }
+    }
+
+    private func virtualInterfacesDetail(_ visit: ServiceManagementModel.VirtualInterfacesVisit) -> some View {
+        NavigationStack {
+            List {
+                if let state = model.virtualInterfacesState(for: visit) {
+                    switch state {
+                    case .idle, .loading:
+                        ProgressView("正在读取虚拟网络接口…")
+                    case .failed(let error):
+                        Notice(text: "无法读取虚拟网络接口。\(error.message)")
+                        Button("重试") { Task { await model.loadVirtualInterfaces(visit) } }
+                    case .loaded(let inventory):
+                        if inventory.failedCount > 0 {
+                            Notice(text: "\(inventory.failedCount) 个接口的详情未能读取；已列出的接口仍会显示。")
+                        }
+                        if inventory.ids.isEmpty {
+                            Text("OVH 未列出虚拟网络接口。")
+                        } else {
+                            ForEach(inventory.ids.indices, id: \.self) { index in
+                                fact("接口 \(index + 1)", inventory.identifier(at: index, privacy: privacy))
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("虚拟网络接口 · 只读")
+            .task { await model.loadVirtualInterfaces(visit) }
+            .refreshable { await model.loadVirtualInterfaces(visit) }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismissVirtualInterfaces(visit) }
                 }
             }
         }
@@ -731,6 +784,14 @@ struct ServiceManagementDetail: View {
                 }
             }
             if model.selected == target {
+                Section("接口清单") {
+                    Button {
+                        virtualInterfacesVisit = model.beginVirtualInterfaces(for: target)
+                    } label: {
+                        Label("虚拟网络接口 · 只读", systemImage: "network")
+                    }
+                    .disabled(model.services.error != nil)
+                }
                 networkSpecifications
             }
         }

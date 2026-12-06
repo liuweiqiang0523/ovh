@@ -344,6 +344,44 @@ struct ServiceOS: Decodable {
     private enum CodingKeys: CodingKey { case currentOS }
 }
 
+struct ServiceVirtualInterfaces: Decodable {
+    private struct Row: Decodable {
+        let uuid: String
+        let detailFailed: Bool
+
+        private enum Keys: String, CodingKey { case uuid, detailError = "_detailError" }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            uuid = try fields.decode(String.self, forKey: .uuid)
+            detailFailed = fields.contains(.detailError)
+        }
+    }
+
+    let ids: [String]
+    let failedCount: Int
+
+    private enum Keys: CodingKey { case interfaces, partial, failedCount }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        let rows = try fields.decode([Row].self, forKey: .interfaces)
+        let parsed = Set(rows.compactMap { UUID(uuidString: $0.uuid) })
+        failedCount = try fields.decode(Int.self, forKey: .failedCount)
+        let partial = try fields.decode(Bool.self, forKey: .partial)
+        // The handler can emit key-only rows without a diagnostic when detail is null.
+        guard parsed.count == rows.count, partial == (failedCount > 0),
+              (rows.filter(\.detailFailed).count...rows.count).contains(failedCount) else {
+            throw PanelError.invalidResponse
+        }
+        ids = rows.map(\.uuid)
+    }
+
+    @MainActor func identifier(at index: Int, privacy: NetworkPrivacy) -> String? {
+        privacy.identifier(ids[index])
+    }
+}
+
 struct ServiceSecondaryDNS: Decodable {
     struct Domain: Decodable {
         let domain: String
@@ -956,6 +994,14 @@ extension PanelAPI {
         } catch PanelError.burstUnsupported {
             return ServiceBurst(status: .unsupported)
         }
+    }
+
+    func serviceVirtualInterfaces(_ target: ServiceTarget, token: String?) async throws -> ServiceVirtualInterfaces {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        // The list and each wave of up to ten upstream detail GETs have separate timeouts.
+        let result: ServiceEnvelope<ServiceVirtualInterfaces> = try await send(
+            servicePath(target, "virtual-network-interface"), token: token, query: scope(target.accountID), timeout: 130)
+        return result.value
     }
 
     func serviceSecondaryDNS(_ target: ServiceTarget, token: String?) async throws -> ServiceSecondaryDNS {

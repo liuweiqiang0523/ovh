@@ -135,6 +135,52 @@ final class ServiceManagementModel: ObservableObject {
         }
     }
 
+    struct VirtualInterfacesVisit: Identifiable, Equatable {
+        let id = UUID()
+        fileprivate let target: ServiceTarget
+    }
+
+    enum VirtualInterfacesState {
+        case idle, loading, loaded(ServiceVirtualInterfaces), failed(PanelError)
+    }
+
+    private var virtualInterfacesVisit: VirtualInterfacesVisit?
+    @Published private var virtualInterfaces: VirtualInterfacesState = .idle
+
+    func beginVirtualInterfaces(for target: ServiceTarget) -> VirtualInterfacesVisit? {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil, services.error == nil else { return nil }
+        let visit = VirtualInterfacesVisit(target: target)
+        virtualInterfacesVisit = visit
+        virtualInterfaces = .idle
+        return visit
+    }
+
+    func endVirtualInterfaces(_ visit: VirtualInterfacesVisit) {
+        guard virtualInterfacesVisit == visit else { return }
+        virtualInterfacesVisit = nil
+        virtualInterfaces = .idle
+    }
+
+    func virtualInterfacesState(for visit: VirtualInterfacesVisit) -> VirtualInterfacesState? {
+        virtualInterfacesVisit == visit ? virtualInterfaces : nil
+    }
+
+    func loadVirtualInterfaces(_ visit: VirtualInterfacesVisit) async {
+        guard virtualInterfacesVisit == visit, !Task.isCancelled, let api else { return }
+        if case .loading = virtualInterfaces { return }
+        virtualInterfaces = .loading
+        defer {
+            if virtualInterfacesVisit == visit, case .loading = virtualInterfaces { virtualInterfaces = .idle }
+        }
+        let result = await attempt { try await api.serviceVirtualInterfaces(visit.target, token: token) }
+        // Selection and session resets invalidate the visit before a late reply can publish or expire auth.
+        guard virtualInterfacesVisit == visit, !Task.isCancelled, !expired(result) else { return }
+        switch result {
+        case .success(let value): virtualInterfaces = .loaded(value)
+        case .failure(let error): virtualInterfaces = .failed(error)
+        }
+    }
+
     enum SecondaryDNSState {
         case idle, loading, loaded(ServiceSecondaryDNS), failed(PanelError)
     }
@@ -218,6 +264,8 @@ final class ServiceManagementModel: ObservableObject {
         renewalPricing = .idle
         burstVisit = nil
         burst = .idle
+        virtualInterfacesVisit = nil
+        virtualInterfaces = .idle
         secondaryDNSVisit = nil
         secondaryDNS = .idle
         interventionHistory = .idle
