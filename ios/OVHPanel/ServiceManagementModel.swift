@@ -88,6 +88,13 @@ final class ServiceManagementModel: ObservableObject {
     @Published private(set) var renewalPricing: RenewalPricingState = .idle
     private var pricingRead = UUID()
 
+    enum SecondaryDNSState {
+        case idle, loading, loaded(ServiceSecondaryDNS), failed(PanelError)
+    }
+
+    @Published private(set) var secondaryDNS: SecondaryDNSState = .idle
+    private var secondaryDNSRead = UUID()
+
     enum InterventionHistoryState {
         case idle, loading, loaded(ServiceInterventionHistory), failed(PanelError)
     }
@@ -157,6 +164,7 @@ final class ServiceManagementModel: ObservableObject {
         selection = UUID()
         selected = nil
         renewalPricing = .idle
+        secondaryDNS = .idle
         interventionHistory = .idle
         detail = .init()
         isLoadingDetail = false
@@ -821,6 +829,33 @@ final class ServiceManagementModel: ObservableObject {
         switch result {
         case .success(let pricing): renewalPricing = .loaded(pricing)
         case .failure(let error): renewalPricing = .failed(error)
+        }
+    }
+
+    func clearSecondaryDNS(for target: ServiceTarget) {
+        guard selected == target else { return }
+        secondaryDNSRead = UUID()
+        secondaryDNS = .idle
+    }
+
+    func loadSecondaryDNS(_ target: ServiceTarget) async {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil,
+              !Task.isCancelled, let api else { return }
+        if case .loading = secondaryDNS { return }
+        let id = selection
+        let request = UUID()
+        secondaryDNSRead = request
+        secondaryDNS = .loading
+        let result = await attempt { try await api.serviceSecondaryDNS(target, token: token) }
+        guard selection == id, secondaryDNSRead == request else { return }
+        if Task.isCancelled {
+            secondaryDNS = .idle
+            return
+        }
+        guard !expired(result) else { return }
+        switch result {
+        case .success(let dns): secondaryDNS = .loaded(dns)
+        case .failure(let error): secondaryDNS = .failed(error)
         }
     }
 

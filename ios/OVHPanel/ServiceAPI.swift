@@ -309,6 +309,45 @@ struct ServiceOS: Decodable {
     private enum CodingKeys: CodingKey { case currentOS }
 }
 
+struct ServiceSecondaryDNS: Decodable {
+    struct Domain: Decodable {
+        let domain: String
+        let dns: String?
+        let detailFailed: Bool
+
+        private enum CodingKeys: String, CodingKey { case domain, dns, detailError = "_detailError" }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            domain = try fields.decode(String.self, forKey: .domain)
+            dns = try fields.decodeIfPresent(String.self, forKey: .dns)
+            detailFailed = fields.contains(.detailError)
+            guard !domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !detailFailed || !fields.contains(.dns) else { throw PanelError.invalidResponse }
+        }
+    }
+
+    let domains: [Domain]
+    let failedCount: Int
+
+    private enum CodingKeys: CodingKey { case domains, partial, failedCount }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        domains = try fields.decode([Domain].self, forKey: .domains)
+        failedCount = try fields.decode(Int.self, forKey: .failedCount)
+        let partial = try fields.decode(Bool.self, forKey: .partial)
+        // Go keeps the domain key even when the detail returns null with no error marker.
+        // A missing nameserver alone does not identify which unmarked rows failed.
+        guard partial == (failedCount > 0),
+              domains.filter(\.detailFailed).count <= failedCount,
+              failedCount <= domains.filter({ $0.dns == nil }).count,
+              Set(domains.map { Data($0.domain.utf8) }).count == domains.count else {
+            throw PanelError.invalidResponse
+        }
+    }
+}
+
 struct ServiceInterventionHistory: Decodable {
     struct Entry: Decodable {
         private struct WireID: Decodable {
@@ -852,6 +891,14 @@ extension PanelAPI {
     func serviceRenewalPricing(_ target: ServiceTarget, token: String?) async throws -> ServiceRenewalPricing {
         guard target.kind == .dedicated else { throw PanelError.invalidResponse }
         return try await serviceRead(target, "pricing", token: token)
+    }
+
+    func serviceSecondaryDNS(_ target: ServiceTarget, token: String?) async throws -> ServiceSecondaryDNS {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        // Budget for the list and one wave of detail requests. More waves can take longer.
+        let result: ServiceEnvelope<ServiceSecondaryDNS> = try await send(
+            servicePath(target, "secondary-dns"), token: token, query: scope(target.accountID), timeout: 130)
+        return result.value
     }
 
     func serviceInterventions(_ target: ServiceTarget, token: String?) async throws -> ServiceInterventionHistory {

@@ -94,6 +94,7 @@ struct ServiceManagementDetail: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var page: Page = .overview
     @State private var presentingPricing = false
+    @State private var presentingSecondaryDNS = false
     @State private var approval: ServiceManagementModel.Approval?
     @State private var aliasDraft = ""
     @State private var editingAlias = false
@@ -191,8 +192,14 @@ struct ServiceManagementDetail: View {
         .onChange(of: presentingPricing) { presented in
             if !presented { model.clearRenewalPricing(for: target) }
         }
+        .sheet(isPresented: $presentingSecondaryDNS, onDismiss: {
+            model.clearSecondaryDNS(for: target)
+        }) { secondaryDNSDetail }
         .onChange(of: model.selected) { selected in
-            if selected != target { presentingPricing = false }
+            if selected != target {
+                presentingPricing = false
+                presentingSecondaryDNS = false
+            }
         }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
             NavigationStack {
@@ -234,6 +241,49 @@ struct ServiceManagementDetail: View {
         .sheet(item: $snapshotApproval) { reviewed in
             snapshotReview(reviewed)
                 .interactiveDismissDisabled()
+        }
+    }
+
+    private var secondaryDNSDetail: some View {
+        NavigationStack {
+            List {
+                if model.selected == target {
+                    switch model.secondaryDNS {
+                    case .idle, .loading:
+                        ProgressView("正在读取辅助 DNS…")
+                    case .failed(let error):
+                        Notice(text: "无法读取辅助 DNS。\(error.message)")
+                        Button("重试") { Task { await model.loadSecondaryDNS(target) } }
+                    case .loaded(let dns):
+                        if dns.failedCount > 0 {
+                            Notice(text: "\(dns.failedCount) 个域名的详情未能读取；下方仍显示已列出的域名。")
+                        } else if dns.domains.isEmpty {
+                            Text("未列出辅助 DNS 域名。")
+                        }
+                        ForEach(Array(dns.domains.enumerated()), id: \.offset) { _, domain in
+                            VStack(alignment: .leading, spacing: 4) {
+                                fact("域名", domain.domain, sensitive: true)
+                                if domain.detailFailed {
+                                    Text("详情读取失败").font(.footnote).foregroundStyle(.secondary)
+                                } else {
+                                    fact("辅助 DNS 服务器", domain.dns, sensitive: true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("辅助 DNS · 只读")
+            .task { await model.loadSecondaryDNS(target) }
+            .refreshable { await model.loadSecondaryDNS(target) }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        model.clearSecondaryDNS(for: target)
+                        presentingSecondaryDNS = false
+                    }
+                }
+            }
         }
     }
 
@@ -567,6 +617,13 @@ struct ServiceManagementDetail: View {
             Section("主网络") {
                 fact("主 IP", row.ip, sensitive: true)
                 fact("反向 DNS", row.reverse, sensitive: true)
+                Button {
+                    model.clearSecondaryDNS(for: target)
+                    presentingSecondaryDNS = true
+                } label: {
+                    Label("辅助 DNS · 只读", systemImage: "globe")
+                }
+                .disabled(model.selected != target)
             }
         }
         SnapshotSection(title: "IP 地址", data: model.detail.ips, loading: model.isLoadingDetail) { addresses in
