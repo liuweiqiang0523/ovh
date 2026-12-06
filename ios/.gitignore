@@ -1,0 +1,5 @@
+DerivedData/
+build/
+dist/
+*.ipa
+xcuserdata/

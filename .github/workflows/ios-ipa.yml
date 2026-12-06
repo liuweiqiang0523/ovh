@@ -1,0 +1,33 @@
+name: iOS unsigned IPA
+
+# The workflow intentionally lives off main, so use a branch-only push trigger.
+on:
+  push:
+    branches: [ios-ipa]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test panel address and origin validation
+        run: |
+          swiftc ios/OVHPanel/PanelAddress.swift ios/Tests/main.swift -o "$RUNNER_TEMP/panel-address-tests"
+          "$RUNNER_TEMP/panel-address-tests"
+      - name: Build and verify unsigned iPhone IPA
+        run: bash ios/build-ipa.sh
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: OVHPanel-unsigned-arm64
+          path: |
+            ios/dist/OVHPanel-unsigned-arm64.ipa
+            ios/dist/OVHPanel-unsigned-arm64.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
