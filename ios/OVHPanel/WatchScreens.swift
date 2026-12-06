@@ -58,7 +58,7 @@ struct LogsScreen: View {
         .onChange(of: privacy.hidden) { _ in page = 0 }
         .panelRefresh(model, .logs)
         .watchConfirmation(model, $approval)
-        .task(id: model.sessionID) { await model.refreshWatchOnEntry(.logs) }
+        .task(id: model.sessionID) { await model.refreshOnEntry(.logs) }
         .task(id: live && scenePhase == .active) {
             if live && scenePhase == .active { await model.pollWatch(.logs, seconds: 5) }
         }
@@ -130,7 +130,7 @@ struct VPSMonitorScreen: View {
         .panelRefresh(model, .vps)
         .watchConfirmation(model, $approval)
         .sheet(isPresented: $adding) { VPSEditor(model: model, subscription: nil) }
-        .task(id: model.sessionID) { await model.refreshWatchOnEntry(.vps) }
+        .task(id: model.sessionID) { await model.refreshOnEntry(.vps) }
         .task(id: scenePhase == .active && !adding) {
             if scenePhase == .active && !adding { await model.pollWatch(.vpsEngine, seconds: 30) }
         }
@@ -187,7 +187,7 @@ private struct VPSSubscriptionScreen: View {
         .navigationTitle("VPS 订阅详情")
         .panelRefresh(model, .vps)
         .watchConfirmation(model, $approval)
-        .task(id: id) { if QueueAction.allowsID(id) { await model.refreshWatchOnEntry(.vpsHistory(id)) } }
+        .task(id: id) { if QueueAction.allowsID(id) { await model.refreshOnEntry(.vpsHistory(id)) } }
     }
 
     private func canChange(_ sub: VPSSubscription) -> Bool {
@@ -334,10 +334,10 @@ private struct VPSEditor: View {
             .onChange(of: plan) { _ in config.datacenters = []; config.os = "" }
             .task(id: config.ovhSubsidiary) {
                 let subsidiary = config.ovhSubsidiary
-                if VPSConfig.region(subsidiary) != nil { await model.refreshWatchOnEntry(.vpsModels(subsidiary)) }
+                if VPSConfig.region(subsidiary) != nil { await model.refreshOnEntry(.vpsModels(subsidiary)) }
             }
             .task(id: config.autoOrder) {
-                if config.autoOrder && model.accounts.value == nil { await model.refreshWatchOnEntry(.accounts) }
+                if config.autoOrder && model.accounts.value == nil { await model.refreshOnEntry(.accounts) }
             }
             .watchConfirmation(model, $approval) { item in
                 if case .saveVPS = item.change { dismiss() }

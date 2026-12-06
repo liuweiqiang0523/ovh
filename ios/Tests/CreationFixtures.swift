@@ -36,6 +36,7 @@ func testCreationFixtures() async {
             expect(request.url?.query == "account=two", "orders pin explicitly selected account")
             body = #"[{"orderId":42,"accountId":"two","date":"2026-01-01","orderStatus":"delivering","priceWithTax":{"text":"10.00 EUR"}}]"#
         case ("GET", "/api/queue"): reads += 1; body = "[]"
+        case ("GET", "/api/queue/timings"): body = "{}"
         case ("POST", "/api/queue"):
             writes.append(request)
             if hold { await withCheckedContinuation { release = $0 } }

@@ -28,6 +28,9 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var monitor = DashboardSection<MonitorStatus>()
     @Published private(set) var subscriptions = DashboardSection<[Subscription]>()
     @Published private(set) var queue = DashboardSection<[QueueTask]>()
+    @Published private(set) var timings = DashboardSection<QueueTimings>()
+    @Published private(set) var isReadingTimings = false
+    private var timingReadID = UUID()
     @Published private(set) var catalog = DashboardSection<Catalog>()
     enum ReadScope: Equatable { case all, stock, queue, monitoring, creation, accounts, history, logs, vps, vpsEngine, vpsModels(String), vpsHistory(String) }
     enum QueueNotice: Equatable { case saved, created(Int), uncertain(PanelError) }
@@ -76,6 +79,9 @@ final class DashboardModel: ObservableObject {
     private(set) lazy var support = SupportModel { [weak self] error in
         _ = self?.invalidateSession(for: error)
     }
+    private(set) lazy var inventory = AccountInventoryModel { [weak self] error in
+        _ = self?.invalidateSession(for: error)
+    }
     @Published private(set) var history = DashboardSection<[PurchaseRecord]>()
     @Published private(set) var orders = DashboardSection<OrderList>()
     @Published private(set) var ordersAccountID: String?
@@ -114,6 +120,7 @@ final class DashboardModel: ObservableObject {
             else {
                 management.connect(api, token: nil)
                 support.connect(api, token: nil)
+                inventory.connect(api, token: nil)
                 access = .ready
                 await refresh()
             }
@@ -134,6 +141,7 @@ final class DashboardModel: ObservableObject {
             self.token = token
             management.connect(api, token: token)
             support.connect(api, token: token)
+            inventory.connect(api, token: token)
             access = .ready
             await refresh()
         case .failure(.setupRequired): access = .setupRequired
@@ -166,6 +174,12 @@ final class DashboardModel: ObservableObject {
         }
         if scope == .all || scope == .queue {
             guard await load(\.queue, generation: generation, { try await api.queue(token) }) else { return }
+            if scope == .queue {
+                guard await load(\.history, generation: generation, { try await api.history(token) }) else { return }
+            }
+            // All timing reads share the same supersession and session checks.
+            await readTimings()
+            guard generation == sessionID, !Task.isCancelled else { return }
         }
         if scope == .logs {
             _ = await load(\.logs, generation: generation) { try await api.logs(token) }
@@ -198,7 +212,7 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func refreshWatchOnEntry(_ scope: ReadScope) async {
+    func refreshOnEntry(_ scope: ReadScope) async {
         let generation = sessionID
         while (isRefreshing || isMutating) && generation == sessionID {
             do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
@@ -332,6 +346,24 @@ final class DashboardModel: ObservableObject {
         guard session == sessionID, request == orderReadID, !Task.isCancelled else { return }
         if case .failure(let error) = result, invalidateSession(for: error) { return }
         orders.apply(result)
+    }
+
+    /// Read-only timing refresh. A newer request supersedes an older one, and a
+    /// result that arrives after a session change is discarded.
+    func readTimings() async {
+        guard access == .ready, let api, connectionError != .rateLimited else { return }
+        let session = sessionID
+        let request = UUID()
+        timingReadID = request
+        isReadingTimings = true
+        defer { if session == sessionID && request == timingReadID { isReadingTimings = false } }
+        let result = await attempt { try await api.timings(token) }
+        guard session == sessionID, request == timingReadID, !Task.isCancelled else { return }
+        if case .failure(let error) = result {
+            if invalidateSession(for: error) { return }
+            if error == .rateLimited { connectionError = error }
+        }
+        timings.apply(result)
     }
 
     var canManageMonitor: Bool {
@@ -495,6 +527,7 @@ final class DashboardModel: ObservableObject {
     private func resetSession() {
         management.reset()
         support.disconnect()
+        inventory.disconnect()
         sessionID = UUID()
         approvalID = nil
         isChangingQueue = false
@@ -519,6 +552,9 @@ final class DashboardModel: ObservableObject {
         monitor = .init()
         subscriptions = .init()
         queue = .init()
+        timings = .init()
+        isReadingTimings = false
+        timingReadID = UUID()
         catalog = .init()
         accounts = .init()
         history = .init()

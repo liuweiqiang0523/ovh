@@ -26,6 +26,8 @@ func testQueueFixtures() async {
         case ("GET", "/api/queue"):
             queueReads += 1
             body = queueBody
+        case ("GET", "/api/queue/timings"): body = "{}"
+        case ("GET", "/api/purchase-history"): body = "[]"
         case ("PUT", "/api/queue/fixture-1/status"), ("PUT", "/api/queue/fixture-1/interval"), ("DELETE", "/api/queue/fixture-1"):
             expect(request.url?.port == 8443 && request.url?.query == nil, "mutation stays at HTTPS origin root")
             expect(request.value(forHTTPHeaderField: "X-Auth-Token") == "fixture-queue-token", "mutation uses native auth")

@@ -120,6 +120,17 @@ private struct PanelView: View {
             } header: { Text("隐私") } footer: {
                 Text("在日志和服务器管理中隐藏 IP、MAC 和主机标识等信息。仅影响本机显示，不会修改服务或日志，也不会清理任意敏感文字。")
             }
+            if model.access == .ready {
+                Section {
+                    NavigationLink {
+                        AccountInventoryScreen(model: model.inventory)
+                    } label: {
+                        Label("OVH 账户与出口", systemImage: "person.2")
+                    }
+                } header: { Text("账户") } footer: {
+                    Text("只读查看子公司、默认标记、凭据状态以及代理/指纹配置，不会修改账户。")
+                }
+            }
             if model.signedIn {
                 Section {
                     Button("退出原生会话", role: .destructive) { signingOut = true }

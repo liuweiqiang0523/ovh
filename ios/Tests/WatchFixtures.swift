@@ -17,6 +17,7 @@ func testWatchFixtures() async throws {
         case ("GET", "/api/auth/status"): body = #"{"success":true,"authEnabled":false,"setupRequired":false}"#
         case ("GET", "/api/monitor/status"): body = #"{"running":false,"check_interval":30,"subscriptions_count":0}"#
         case ("GET", "/api/monitor/subscriptions"), ("GET", "/api/queue"): body = "[]"
+        case ("GET", "/api/queue/timings"): body = "{}"
         case ("GET", "/api/servers"): body = #"{"servers":[]}"#
         case ("GET", "/api/accounts"):
             if accountsRequireLogin { status = 401; body = #"{"code":"INVALID_SESSION"}"# }

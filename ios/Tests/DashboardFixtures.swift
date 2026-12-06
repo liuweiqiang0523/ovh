@@ -35,6 +35,8 @@ func testDashboardFixtures() async throws {
                     body = #"[{"planCode":"demo","datacenters":null,"lastStatus":{"gra":"unavailable"}}]"#
                 case "/api/queue":
                     body = failQueue ? "<html>Bad proxy response</html>" : #"[{"id":"t1","planCode":"demo","status":"paused","datacenter":"gra","retryCount":9}]"#
+                case "/api/queue/timings":
+                    body = failQueue ? "<html>Bad proxy response</html>" : "{}"
                 case "/api/servers":
                     expect(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "showApiServers", value: "true")], "catalog includes availability")
                     body = #"{"servers":[{"planCode":"demo","name":"Demo","cpu":"Demo CPU","datacenters":[{"datacenter":"gra","availability":"unavailable"}],"stockStale":true}],"cacheInfo":{"usingExpiredCache":true}}"#
@@ -53,7 +55,7 @@ func testDashboardFixtures() async throws {
     expect(dashboard.access == .loginRequired && dashboard.connectionError == .rateLimited, "rate limit does not trigger further requests")
     locked = false
     await dashboard.signIn(username: "fixture-user", password: "fixture-input")
-    expect(dashboard.access == .ready && requests.count == 7, "login loads exactly four GET resources")
+    expect(dashboard.access == .ready && requests.count == 8, "login loads exactly five GET resources")
     expect(dashboard.catalog.value?.servers.first?.datacenters.first?.availability == "unavailable", "catalog stock fixture")
     expect(dashboard.catalog.value?.cacheInfo?.usingExpiredCache == true && dashboard.catalog.value?.servers.first?.stockStale == true, "server-side stale flags")
     expect(dashboard.monitor.value?.checkInterval == 30 && dashboard.monitor.value?.regionIssues?.count == 1, "monitor status fixture")

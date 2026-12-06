@@ -86,6 +86,12 @@ struct QueueTask: Decodable, Identifiable {
     let orderId: String?
     let stopReason: String?
     let updatedAt: String?
+    let duration: String?
+    let coupon: String?
+    let preorder: Bool?
+    let orderGroup: String?
+    let groupLimit: Int?
+    let orderPhase: String?
 
     var title: String { planName.flatMap { $0.isEmpty ? nil : $0 } ?? planCode }
 }
@@ -328,6 +334,14 @@ struct PanelAPI {
     }
     func queue(_ token: String?) async throws -> [QueueTask] {
         try await send("/api/queue", token: token)
+    }
+
+    private struct TimingsEnvelope: Decodable { let timings: QueueTimings? }
+
+    /// Read-only snapshot. The map decoder drops malformed entries individually.
+    func timings(_ token: String?) async throws -> QueueTimings {
+        let result: TimingsEnvelope = try await send("/api/queue/timings", token: token)
+        return result.timings ?? QueueTimings()
     }
 
     struct MonitorPauseReceipt: Decodable {

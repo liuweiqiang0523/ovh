@@ -17,6 +17,7 @@ func testVPSFixtures() async throws {
         case "POST /api/auth/login": body = #"{"success":true,"token":"test-session"}"#
         case "GET /api/monitor/status": body = #"{"running":false,"check_interval":30,"subscriptions_count":0}"#
         case "GET /api/monitor/subscriptions", "GET /api/queue": body = "[]"
+        case "GET /api/queue/timings": body = "{}"
         case "GET /api/servers": body = #"{"servers":[]}"#
         case "GET /api/vps-monitor/status":
             body = """

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline PBX source membership and support read-only surface checks."""
+"""Offline PBX source membership and read-only surface checks."""
 import pathlib
 import plistlib
 import subprocess
@@ -17,4 +17,18 @@ for name in ('SupportData.swift', 'SupportModel.swift', 'SupportScreen.swift'):
     text = (root / 'OVHPanel' / name).read_text()
     assert 'httpMethod' not in text and 'method:' not in text and 'body: JSON' not in text
     assert 'WebView' not in text and 'chat/session' not in text
-print(f'Source membership passed: {len(expected)} Swift files; support read-only surface lint passed')
+for name in ('AccountInventoryData.swift', 'AccountInventoryModel.swift', 'AccountInventoryScreen.swift'):
+    text = (root / 'OVHPanel' / name).read_text()
+    for forbidden in ('httpMethod', 'proxy-test', 'proxy-check', '/verify', 'set-default', '"POST"', '"PUT"', '"DELETE"'):
+        assert forbidden not in text, (name, forbidden)
+    assert 'appKey' not in text or 'CodingKeys' in text
+print(f'Source membership passed: {len(expected)} Swift files; support and account inventory read-only surface lint passed')
+
+queue = (root / 'OVHPanel/QueueScreen.swift').read_text()
+assert '本轮耗时' not in queue and '最近记录轮次' in queue, 'timing must be labeled as a recorded round'
+assert '未归属任务' in queue, 'composite timing must be visibly unattributed'
+assert 'refreshOnEntry(.history)' in queue, 'queue entry must not drop the history read when busy'
+assert 'unpaidOrders(history, now: context.date)' in queue, 'recompute unpaid membership on timeline ticks'
+assert 'isDeadlineEstimated' in queue and '预计剩余' in queue, 'label fallback payment deadline as estimated'
+assert '筛选子集' in queue, 'mark grouped counts and status as filtered when applicable'
+print('Queue inspection source presentation lint passed')

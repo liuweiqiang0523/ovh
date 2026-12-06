@@ -4,7 +4,11 @@ import SwiftUI
 struct QueueScreen: View {
     @ObservedObject var model: DashboardModel
     let goHome: () -> Void
-    @State private var filter: QueueFilter = .all
+    @State private var filter: QueueStatusFilter = .all
+    @State private var search = ""
+    @State private var dcFacet: Set<String> = []
+    @State private var accFacet: Set<String> = []
+    @State private var grouped = true
 
     var body: some View {
         List {
@@ -14,37 +18,308 @@ struct QueueScreen: View {
                     NavigationLink("创建抢购任务") { QueueCreateScreen(model: model) }
                     NavigationLink("OVH 订单") { OrdersScreen(model: model) }
                     NavigationLink("抢购历史") { PurchaseHistoryScreen(model: model) }
+                    NavigationLink("最近记录轮次") { QueueTimingsScreen(model: model) }
                 }
                 QueueFeedback(model: model)
+                if model.history.error != nil {
+                    Text("未能刷新抢购历史，暂不显示待付款订单。").font(.footnote).foregroundStyle(.secondary)
+                } else if let history = model.history.value {
+                    UnpaidSection(model: model, history: history)
+                }
                 SnapshotSection(title: "任务", data: model.queue, loading: model.isRefreshing) { tasks in
-                    Picker("筛选", selection: $filter) {
-                        ForEach(QueueFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    let visible = tasks.filter { filter.includes($0.status) }
-                    if visible.isEmpty { Text(tasks.isEmpty ? "没有队列任务" : "此筛选下没有任务").foregroundStyle(.secondary) }
-                    ForEach(visible) { task in
-                        NavigationLink(value: QueueRoute(taskID: task.id)) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(task.title).font(.headline)
-                                Text("\(task.datacenter) · \(task.statusLabel) · 已检查 \(task.retryCount) 次")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.padding(.vertical, 3)
+                    QueueOverviewRow(tasks: tasks, updatedAt: model.queue.updatedAt)
+                    filterBar(tasks)
+                    let visible = QueueInspection.filter(tasks, query: search, status: filter,
+                                                         datacenters: dcFacet, accounts: accFacet)
+                    if visible.isEmpty {
+                        Text(tasks.isEmpty ? "没有队列任务" : "此筛选下没有任务").foregroundStyle(.secondary)
+                    } else if grouped {
+                        let fullCounts = Dictionary(grouping: tasks, by: QueueInspection.bundleKey).mapValues(\.count)
+                        ForEach(QueueInspection.groups(visible)) { group in
+                            DisclosureGroup {
+                                ForEach(group.tasks) { task in taskRow(task) }
+                            } label: {
+                                QueueGroupLabel(group: group, accountName: accountName(group.accountId),
+                                                isSubset: (fullCounts[group.id] ?? group.total) > group.total)
+                            }
                         }
+                    } else {
+                        ForEach(visible) { task in taskRow(task) }
                     }
                 }
             }
         }
         .navigationTitle("队列")
+        .searchable(text: $search, prompt: "搜索机型、机房、账户或任务")
         .panelRefresh(model, .queue)
+        .task(id: model.sessionID) { await model.refreshOnEntry(.history) }
+    }
+
+    @ViewBuilder private func filterBar(_ tasks: [QueueTask]) -> some View {
+        let scoped = tasks.filter { filter.includes($0.status) }
+        let facets = QueueInspection.facets(scoped, selectedDatacenters: dcFacet, selectedAccounts: accFacet)
+        Picker("筛选", selection: $filter) {
+            ForEach(QueueStatusFilter.allCases) { Text($0.rawValue).tag($0) }
+        }
+        HStack(spacing: 12) {
+            Menu {
+                ForEach(facets.datacenters) { option in
+                    Button {
+                        dcFacet = toggled(option.value, in: dcFacet)
+                    } label: {
+                        Label("\(option.value.isEmpty ? "未知机房" : option.value)（\(option.count)）",
+                              systemImage: dcFacet.contains(option.value) ? "checkmark.circle.fill" : "circle")
+                    }
+                }
+            } label: {
+                Label(dcFacet.isEmpty ? "机房" : "机房 \(dcFacet.count)", systemImage: "building.2")
+            }
+            Menu {
+                ForEach(facets.accounts) { option in
+                    Button {
+                        accFacet = toggled(option.value, in: accFacet)
+                    } label: {
+                        Label("\(accountName(option.value))（\(option.count)）",
+                              systemImage: accFacet.contains(option.value) ? "checkmark.circle.fill" : "circle")
+                    }
+                }
+            } label: {
+                Label(accFacet.isEmpty ? "账户" : "账户 \(accFacet.count)", systemImage: "person.crop.circle")
+            }
+            Spacer()
+            Toggle("分组", isOn: $grouped).labelsHidden().accessibilityLabel("按设置分组显示")
+        }
+        .font(.subheadline)
+        if !dcFacet.isEmpty || !accFacet.isEmpty || !search.isEmpty {
+            Button("清除筛选") {
+                dcFacet = []
+                accFacet = []
+                search = ""
+            }.font(.footnote)
+        }
+    }
+
+    private func toggled(_ value: String, in set: Set<String>) -> Set<String> {
+        var next = set
+        if next.contains(value) { next.remove(value) } else { next.insert(value) }
+        return next
+    }
+
+    private func accountName(_ id: String) -> String {
+        guard !id.isEmpty else { return "未知账户" }
+        return model.accounts.value?.first(where: { $0.id == id })?.name ?? id
+    }
+
+    private func taskRow(_ task: QueueTask) -> some View {
+        NavigationLink(value: QueueRoute(taskID: task.id)) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(task.title).font(.headline)
+                Text("\(task.datacenter) · \(task.statusLabel) · 已检查 \(task.retryCount) 次")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let timing = model.timings.value?.timing(for: task) {
+                    Label("最近记录轮次 \(timing.outcomeLabel) · \(QueueInspection.formatMs(timing.totalMs))", systemImage: "timer")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }.padding(.vertical, 3)
+        }
+    }
+}
+
+@MainActor
+private struct QueueOverviewRow: View {
+    let tasks: [QueueTask]
+    let updatedAt: Date?
+
+    var body: some View {
+        let live = tasks.filter { $0.status == "running" || $0.status == "pending" }
+        let attempts = tasks.reduce(0) { $0 + $1.retryCount }
+        let ordered = tasks.filter { $0.status == "completed" }.count
+        let paused = tasks.filter { $0.status == "paused" }.count
+        VStack(alignment: .leading, spacing: 6) {
+            Text(live.isEmpty ? "当前没有进行中的任务"
+                              : "正在抢 \(QueueInspection.countOrders(live)) 单 · \(live.count) 个任务")
+                .font(.subheadline.bold())
+            HStack(spacing: 18) {
+                stat("尝试", attempts)
+                stat("已下单", ordered)
+                stat("已暂停", paused)
+            }
+            if let updatedAt {
+                Text("更新于 \(updatedAt.formatted(date: .omitted, time: .standard))")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }.padding(.vertical, 2)
+    }
+
+    private func stat(_ title: String, _ value: Int) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value.formatted()).font(.headline).monospacedDigit()
+        }
+    }
+}
+
+@MainActor
+private struct QueueGroupLabel: View {
+    let group: QueueGroup
+    let accountName: String
+    let isSubset: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(group.title).font(.headline).lineLimit(1)
+                if group.total > 1 {
+                    Text("×\(group.total)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(isSubset ? "筛选子集 · \(group.statusLabel)" : group.statusLabel).font(.caption)
+            }
+            Text(group.datacenters.map { $0.count > 1 ? "\($0.code) ×\($0.count)" : $0.code }
+                .joined(separator: " · "))
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text(accountName).lineLimit(1)
+                Text("\(group.orderedCount)/\(group.total) 已下单")
+                if let limit = group.groupLimit { Text("共享上限 \(limit)") }
+            }.font(.caption2).foregroundStyle(.secondary)
+        }.padding(.vertical, 2)
+    }
+}
+
+@MainActor
+private struct UnpaidSection: View {
+    @ObservedObject var model: DashboardModel
+    let history: [PurchaseRecord]
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let orders = QueueInspection.unpaidOrders(history, now: context.date)
+            if let first = orders.first {
+                Section {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("\(first.planCode) · \(first.datacenter.uppercased()) 历史记录显示待付款",
+                              systemImage: "clock")
+                            .font(.subheadline)
+                        HStack(spacing: 10) {
+                            if let amount = first.amount {
+                                Text("\(amount.formatted()) \(first.currency ?? "")")
+                                    .font(.headline).monospacedDigit()
+                            }
+                            let remaining = countdown(first.deadline, now: context.date)
+                            Text(first.isDeadlineEstimated ? "预计剩余 \(remaining)" : "剩余 \(remaining)")
+                                .font(.caption)
+                                .foregroundStyle(first.deadline.timeIntervalSince(context.date) < 86_400 ? Color.red : Color.secondary)
+                        }
+                        Text("订单 #\(String(first.orderId)) · \(first.accountId)").font(.caption2).foregroundStyle(.secondary)
+                    }.padding(.vertical, 2)
+                    if orders.count > 1 { Text("另有 \(orders.count - 1) 单记录为待付款").font(.footnote) }
+                    NavigationLink("在抢购历史中查看") { PurchaseHistoryScreen(model: model) }
+                } header: { Text("历史待付款") } footer: {
+                    Text("仅依据面板记录，未实时核对 OVH。预计截止不代表实际付款期限；请在 OVH 核对订单状态和期限。原生不提供付款操作。")
+                }
+            }
+        }
+    }
+
+    private func countdown(_ deadline: Date, now: Date) -> String {
+        let seconds = max(0, Int(deadline.timeIntervalSince(now)))
+        let days = seconds / 86_400, hours = (seconds % 86_400) / 3_600, minutes = (seconds % 3_600) / 60
+        if days > 0 { return "\(days) 天 \(hours) 小时" }
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分" }
+        return "\(minutes) 分"
+    }
+}
+
+@MainActor
+struct QueueTimingsScreen: View {
+    @ObservedObject var model: DashboardModel
+
+    var body: some View {
+        List {
+            SnapshotSection(title: "最近记录轮次 · 链路耗时", data: model.timings, loading: model.isReadingTimings) { timings in
+                if timings.isEmpty { Text("服务端还没有耗时数据。").foregroundStyle(.secondary) }
+                ForEach(timings.orderedEntries) { entry in
+                    DisclosureGroup {
+                        TimingDetail(timing: entry.timing)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if entry.isComposite {
+                                Text("未归属任务 · 旧版链路诊断").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(entry.key).font(.subheadline).lineLimit(1)
+                            HStack(spacing: 8) {
+                                Text(entry.timing.outcomeLabel)
+                                Text(QueueInspection.formatMs(entry.timing.totalMs))
+                                if !entry.timing.at.isEmpty { Text(entry.timing.at) }
+                            }.font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("最近记录轮次")
+        .task { await model.readTimings() }
+        .refreshable { await model.readTimings() }
+        .toolbar {
+            Button { Task { await model.readTimings() } } label: {
+                if model.isReadingTimings { ProgressView().accessibilityLabel("正在读取耗时") }
+                else { Label("刷新", systemImage: "arrow.clockwise") }
+            }.disabled(model.isReadingTimings || model.isMutating)
+        }
+    }
+}
+
+@MainActor
+private struct TimingDetail: View {
+    let timing: QueueTiming
+
+    var body: some View {
+        Text("此数据来自最近记录轮次，不代表当前任务配置。")
+            .font(.caption).foregroundStyle(.secondary)
+        LabeledContent("记录结论", value: timing.outcomeLabel)
+        LabeledContent("总耗时", value: QueueInspection.formatMs(timing.totalMs))
+        if !timing.at.isEmpty { LabeledContent("记录时间", value: timing.at) }
+        if timing.phases.isEmpty {
+            Text("这次没有阶段数据。").font(.caption).foregroundStyle(.secondary)
+        } else {
+            let slowest = max(1, timing.phases.map(\.ms).max() ?? 0)
+            ForEach(timing.phases.indices, id: \.self) { index in
+                let phase = timing.phases[index]
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(phase.name)
+                        Spacer()
+                        Text(QueueInspection.formatMs(phase.ms)).monospacedDigit().foregroundStyle(.secondary)
+                    }.font(.caption)
+                    GeometryReader { geometry in
+                        Capsule()
+                            .fill(phase.ms == slowest ? Color.accentColor : Color.secondary.opacity(0.45))
+                            .frame(width: max(2, geometry.size.width * CGFloat(phase.ms) / CGFloat(slowest)), height: 4)
+                    }.frame(height: 4)
+                }
+            }
+        }
+        if let dispatch = timing.dispatch {
+            LabeledContent("派发", value: "\(dispatch.detectionToWriteUs) µs · \(dispatch.connectionReused ? "复用连接" : "新建连接") · \(dispatch.prewarmed ? "购物车已预热" : "冷启动")")
+        }
+        if let stats = timing.dispatchStats {
+            LabeledContent("历史派发分位", value: "p50 \(stats.p50Us) µs · p99 \(stats.p99Us) µs · \(stats.samples) 次")
+        }
     }
 }
 
 @MainActor
 private struct OrdersScreen: View {
     @ObservedObject var model: DashboardModel
-    @State private var accountID = ""
+    @State private var accountID: String
     @State private var search = ""
     @State private var status = ""
+
+    init(model: DashboardModel, initialAccountID: String = "") {
+        _model = ObservedObject(wrappedValue: model)
+        _accountID = State(initialValue: initialAccountID)
+    }
 
     var body: some View {
         List {
@@ -133,7 +408,7 @@ private struct PurchaseHistoryScreen: View {
         }
         .navigationTitle("抢购历史")
         .searchable(text: $search, prompt: "搜索机型、机房、账户或订单")
-        .task { await model.refresh(.history) }
+        .task(id: model.sessionID) { await model.refreshOnEntry(.history) }
         .panelRefresh(model, .history)
     }
 }
@@ -240,18 +515,6 @@ struct QueueCreateScreen: View {
     }
 }
 
-private enum QueueFilter: String, CaseIterable {
-    case all = "全部", active = "进行中", paused = "已暂停", ended = "已结束"
-    func includes(_ status: String) -> Bool {
-        switch self {
-        case .all: return true
-        case .active: return status == "running" || status == "pending"
-        case .paused: return status == "paused"
-        case .ended: return status == "completed" || status == "failed"
-        }
-    }
-}
-
 @MainActor
 struct QueueDetail: View {
     @ObservedObject var model: DashboardModel
@@ -269,10 +532,13 @@ struct QueueDetail: View {
             }
             if let task = model.queue.value?.first(where: { $0.id == taskID }) {
                 controls(task)
+                timing(task)
+                orderLinks(task)
             }
         }
         .navigationTitle("任务详情")
         .panelRefresh(model, .queue)
+        .task { if model.timings.value == nil { await model.readTimings() } }
         .confirmationDialog("确认任务操作", isPresented: $showingConfirmation, titleVisibility: .visible, presenting: approval) { item in
             Button(item.action.title, role: item.action == .delete ? .destructive : nil) {
                 Task { await model.confirm(item) }
@@ -294,10 +560,31 @@ struct QueueDetail: View {
         LabeledContent("检查次数", value: task.retryCount.formatted())
         LabeledContent("提交失败", value: (task.failureCount ?? 0).formatted())
         LabeledContent("自动付款", value: task.autoPay == true ? "开启" : "关闭")
+        if let duration = task.duration, !duration.isEmpty { LabeledContent("购买期限", value: duration) }
         if let order = task.orderId, !order.isEmpty { LabeledContent("订单 ID", value: order) }
         if let options = task.options, !options.isEmpty { LabeledContent("选配", value: options.joined(separator: " · ")) }
         if let reason = task.stopReason, !reason.isEmpty { LabeledContent("停止原因", value: reason) }
         if let updated = task.updatedAt, !updated.isEmpty { LabeledContent("服务端更新", value: updated) }
+    }
+
+    @ViewBuilder private func timing(_ task: QueueTask) -> some View {
+        SnapshotSection(title: "最近记录轮次耗时", data: model.timings, loading: model.isReadingTimings) { timings in
+            if let timing = timings.timing(for: task) { TimingDetail(timing: timing) }
+            else { Text("没有与此任务 ID 精确匹配的耗时记录。").foregroundStyle(.secondary) }
+        }
+    }
+
+    @ViewBuilder private func orderLinks(_ task: QueueTask) -> some View {
+        if let order = task.orderId, !order.isEmpty {
+            Section {
+                if let account = task.accountId, !account.isEmpty {
+                    NavigationLink("在 OVH 订单中查看") { OrdersScreen(model: model, initialAccountID: account) }
+                }
+                NavigationLink("在抢购历史中查看") { PurchaseHistoryScreen(model: model) }
+            } header: { Text("订单 #\(order)") } footer: {
+                Text("只读入口：打开账户订单列表或本机抢购历史。原生不提供付款、余额支付或订单跟踪写入。")
+            }
+        }
     }
 
     private func controls(_ task: QueueTask) -> some View {
@@ -356,7 +643,7 @@ private struct QueueFeedback: View {
     }
 }
 
-private extension QueueTask {
+extension QueueTask {
     var statusLabel: String {
         switch status {
         case "running": return "运行中"
