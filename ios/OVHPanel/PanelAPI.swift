@@ -228,12 +228,19 @@ enum QueueAction: Equatable {
 }
 
 enum PanelError: Error, Equatable {
-    case alreadyOrdered
+    case alreadyOrdered, rescueBootChanged
+    case rescueExitUnavailable, rescueExitUntrackable, rescueExitRebootFailed, rescueExitAlreadyRequested, rescueExitBootWriteFailed
     case offline, invalidResponse, redirect, invalidSession, setupRequired, badCredentials, rateLimited, http(Int)
 
     var message: String {
         switch self {
         case .alreadyOrdered: return "任务已下单，不能恢复或改为暂停。"
+        case .rescueBootChanged: return "面板未执行救援操作：启动配置已变化或无法复核。请根据最新状态重新核对。"
+        case .rescueExitUnavailable: return "面板未提供救援退出 v2（HTTP 404）。不会改用旧接口，请联系管理员。"
+        case .rescueExitUntrackable: return "面板确认已写入硬盘启动项，但未返回可追踪的重启任务。重启结果未知。"
+        case .rescueExitRebootFailed: return "面板确认已写入硬盘启动项，但未能确认重启请求。"
+        case .rescueExitAlreadyRequested: return "面板确认已写入硬盘启动项。OVH 报告已有重启请求，但未返回新任务，无法确认该重启采用的启动项。"
+        case .rescueExitBootWriteFailed: return "面板无法确认启动项写入；本次未请求重启。请刷新核对启动项。"
         case .offline: return "无法连接。请检查网络、面板地址和 HTTPS 证书。"
         case .invalidResponse: return "面板返回了无法读取的数据。请检查当前地址是否支持面板 API。"
         case .redirect: return "API 返回了重定向。请检查面板地址或反向代理配置。"
@@ -346,7 +353,7 @@ struct PanelAPI {
     func orders(accountID: String, token: String?) async throws -> OrderList {
         var failures = 0
         let items: [OVHOrder] = try await send("/api/ovh/account/orders", token: token,
-                                               query: [URLQueryItem(name: "account", value: accountID)]) { response in
+                                               query: [URLQueryItem(name: "account", value: accountID)]) { response, _ in
             failures = max(0, Int(response.value(forHTTPHeaderField: "X-Partial-Failures") ?? "") ?? 0)
         }
         guard items.allSatisfy({ $0.accountId == accountID && $0.orderId > 0 }),
@@ -479,7 +486,8 @@ struct PanelAPI {
     }
 
     func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
-                                    query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse) -> Void)? = nil) async throws -> T {
+                            query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse, Data) throws -> Void)? = nil,
+                            mapHTTPError: ((Int, String?, Data) -> PanelError?)? = nil) async throws -> T {
         // The web client uses origin-root /api even when its entry URL contains a path.
         guard PanelAddress.isHTTPS(address), var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else {
             throw PanelError.invalidResponse
@@ -508,6 +516,7 @@ struct PanelAPI {
         if (300..<400).contains(status) { throw PanelError.redirect }
         guard (200..<300).contains(status) else {
             let code = (try? JSONDecoder().decode(ErrorCode.self, from: data))?.code
+            if let error = mapHTTPError?(status, code, data) { throw error }
             switch (status, code) {
             case (401, "INVALID_SESSION"), (401, "NO_SESSION"): throw PanelError.invalidSession
             case (401, "SETUP_REQUIRED"), (409, "SETUP_REQUIRED"): throw PanelError.setupRequired
@@ -518,7 +527,7 @@ struct PanelAPI {
             }
         }
         guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw PanelError.invalidResponse }
-        inspect?(http)
+        try inspect?(http, data)
         return result
     }
 }

@@ -4,7 +4,7 @@ import SwiftUI
 struct LogsScreen: View {
     @ObservedObject var model: DashboardModel
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("maskPanelLogAddresses") private var masked = true
+    @EnvironmentObject private var privacy: NetworkPrivacy
     @State private var live = true
     @State private var query = ""
     @State private var level = ""
@@ -21,14 +21,13 @@ struct LogsScreen: View {
                     ForEach(levels, id: \.self) { Text($0).tag($0) }
                 }
                 Toggle("自动刷新（5 秒）", isOn: $live)
-                Toggle("隐藏日志中的 IP 地址", isOn: $masked)
             }
             WatchFeedback(model: model, logs: true)
             SnapshotSection(title: "系统日志", data: model.logs, loading: model.isRefreshing) { logs in
                 let counts = Dictionary(grouping: logs, by: \.level).mapValues(\.count)
                 Text("共 \(logs.count) 条 · " + levels.map { "\($0) \(counts[$0, default: 0])" }.joined(separator: " · "))
                     .font(.footnote)
-                let filtered = logs.reversed().filter { $0.matches(query, level: level, masked: masked) }
+                let filtered = logs.reversed().filter { $0.matches(query, level: level, masked: privacy.hidden) }
                 let pages = max(1, (filtered.count + pageSize - 1) / pageSize)
                 let current = min(page, pages - 1)
                 if filtered.isEmpty { Text(logs.isEmpty ? "没有日志" : "没有匹配的日志").foregroundStyle(.secondary) }
@@ -56,7 +55,7 @@ struct LogsScreen: View {
         .searchable(text: $query, prompt: "消息或来源")
         .onChange(of: query) { _ in page = 0 }
         .onChange(of: level) { _ in page = 0 }
-        .onChange(of: masked) { _ in page = 0 }
+        .onChange(of: privacy.hidden) { _ in page = 0 }
         .panelRefresh(model, .logs)
         .watchConfirmation(model, $approval)
         .task(id: model.sessionID) { await model.refreshWatchOnEntry(.logs) }
@@ -66,7 +65,7 @@ struct LogsScreen: View {
     }
 
     private func row(_ log: PanelLog) -> some View {
-        let shown = log.display(masked: masked)
+        let shown = log.display(masked: privacy.hidden)
         return VStack(alignment: .leading, spacing: 4) {
             Text("\(log.level) · \(shown.source)").font(.caption.bold())
                 .foregroundStyle(log.level == "ERROR" ? Color.red : log.level == "WARNING" ? Color.orange : Color.secondary)

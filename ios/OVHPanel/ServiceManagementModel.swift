@@ -17,6 +17,39 @@ struct ServiceDetailSnapshot {
 @MainActor
 final class ServiceManagementModel: ObservableObject {
     enum Notice: Equatable { case accepted(ServiceAction, taskID: String?), uncertain(PanelError) }
+    struct RescueApproval: Identifiable {
+        let id = UUID()
+        let target: ServiceTarget
+        let accountLabel: String
+        let action: ServiceRescueAction
+        let status: ServiceRescueStatus
+        let destinationBoot: Int64
+        let exitReview: ExitReview?
+    }
+    struct ExitReview: Equatable {
+        let current, disk: RescueExitBootCatalog.Boot
+    }
+    struct RescueReceipt {
+        let approvalID: UUID
+        let actionTitle: String
+        let destinationBoot: Int64
+        let recipient: String?
+        var taskID: String?
+        var error: PanelError?
+        var responded = false
+        var terminalState: String?
+    }
+    @Published private(set) var rescue = DashboardSection<ServiceRescueStatus>()
+    @Published private(set) var rescueExitCatalog = DashboardSection<RescueExitBootCatalog>()
+    @Published private(set) var isLoadingRescue = false
+    @Published private(set) var rescuePreflightMessage: String?
+    @Published private var rescueApprovalID: UUID?
+    private var rescuePreflightID: UUID?
+    @Published private var rescueReceipts: [ServiceReceiptKey: RescueReceipt] = [:]
+
+    func rescueReceipt(for target: ServiceTarget) -> RescueReceipt? {
+        receiptKey(target).flatMap { rescueReceipts[$0] }
+    }
     enum SnapshotNotice: Equatable {
         case accepted(VPSSnapshotAction, taskID: String?)
         case changed, preflightFailed(PanelError), uncertain(PanelError)
@@ -38,7 +71,7 @@ final class ServiceManagementModel: ObservableObject {
     @Published private var snapshotApprovalID: UUID?
     private var snapshotPreflightID: UUID?
 
-    private struct SnapshotReceiptKey: Hashable {
+    private struct ServiceReceiptKey: Hashable {
         let origin: PanelAddress.Origin
         let target: ServiceTarget
     }
@@ -52,15 +85,15 @@ final class ServiceManagementModel: ObservableObject {
     }
     // App-lifetime receipts survive detail, account and session changes. Scope to the
     // API origin, not the saved entry path or the current token.
-    @Published private var snapshotReceipts: [SnapshotReceiptKey: SnapshotReceipt] = [:]
+    @Published private var snapshotReceipts: [ServiceReceiptKey: SnapshotReceipt] = [:]
 
-    private func snapshotReceiptKey(_ target: ServiceTarget) -> SnapshotReceiptKey? {
+    private func receiptKey(_ target: ServiceTarget) -> ServiceReceiptKey? {
         guard let api, let origin = PanelAddress.origin(api.address) else { return nil }
-        return SnapshotReceiptKey(origin: origin, target: target)
+        return ServiceReceiptKey(origin: origin, target: target)
     }
 
     func snapshotReceiptNotice(for target: ServiceTarget) -> SnapshotNotice? {
-        snapshotReceiptKey(target).flatMap { snapshotReceipts[$0]?.outcome }
+        receiptKey(target).flatMap { snapshotReceipts[$0]?.outcome }
     }
     struct Approval: Identifiable {
         let id = UUID()
@@ -70,6 +103,11 @@ final class ServiceManagementModel: ObservableObject {
         let bootModeLabel: String?
     }
 
+    enum InterventionHistoryState {
+        case idle, loading, loaded(ServiceInterventionHistory), failed(PanelError)
+    }
+
+    @Published private(set) var interventionHistory: InterventionHistoryState = .idle
     @Published private(set) var accounts = DashboardSection<[PanelAccount]>()
     @Published private(set) var services = DashboardSection<[ManagedService]>()
     @Published private(set) var aliases = DashboardSection<[String: String]>()
@@ -80,6 +118,7 @@ final class ServiceManagementModel: ObservableObject {
     @Published private(set) var isLoadingAccounts = false
     @Published private(set) var isLoadingList = false
     @Published private(set) var isLoadingDetail = false
+    @Published private(set) var isLoadingNetwork = false
     @Published private(set) var isLoadingManagement = false
     @Published private(set) var isLoadingBootModes = false
     @Published private(set) var managementReady = false
@@ -92,6 +131,7 @@ final class ServiceManagementModel: ObservableObject {
     private var scope = UUID()
     private var selection = UUID()
     private var bootRead = UUID()
+    private var interventionRead = UUID()
     @Published private var approvalID: UUID?
     private let expire: (PanelError) -> Void
 
@@ -126,8 +166,10 @@ final class ServiceManagementModel: ObservableObject {
     private func clearSelection() {
         selection = UUID()
         selected = nil
+        interventionHistory = .idle
         detail = .init()
         isLoadingDetail = false
+        isLoadingNetwork = false
         isLoadingManagement = false
         isLoadingBootModes = false
         managementReady = false
@@ -138,7 +180,12 @@ final class ServiceManagementModel: ObservableObject {
         isLoadingSnapshot = false
         isLoadingBackup = false
         snapshotNotice = nil
+        rescue = .init()
+        rescueExitCatalog = .init()
+        isLoadingRescue = false
+        rescuePreflightMessage = nil
         invalidateSnapshotReview()
+        invalidateRescueReview()
     }
 
     func invalidateSnapshotReview() {
@@ -152,6 +199,7 @@ final class ServiceManagementModel: ObservableObject {
         isLoadingAccounts = true
         approvalID = nil
         invalidateSnapshotReview()
+        invalidateRescueReview()
         defer { if session == generation { isLoadingAccounts = false } }
         let result = await attempt { try await api.accounts(token) }
         guard session == generation, !Task.isCancelled, !expired(result) else { return }
@@ -185,6 +233,7 @@ final class ServiceManagementModel: ObservableObject {
         isLoadingList = true
         approvalID = nil
         invalidateSnapshotReview()
+        invalidateRescueReview()
         defer { if scope == scopeID { isLoadingList = false } }
         let result = await attempt { try await api.ownedServices(kind, accountID: accountID, token: token) }
         guard scope == scopeID, !Task.isCancelled, !expired(result) else { return }
@@ -225,7 +274,7 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     func refresh(_ target: ServiceTarget) async {
-        guard selected == target, !isWriting, !isLoadingManagement, !isLoadingList else { return }
+        guard selected == target, !isWriting, !isLoadingManagement, !isLoadingList, !isLoadingRescue else { return }
         let id = selection
         await reloadList()
         guard selection == id else { return }
@@ -234,11 +283,14 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     private func reloadManagement(_ target: ServiceTarget) async {
-        guard selected == target, !isLoadingManagement, !Task.isCancelled, let api else { return }
+        guard selected == target, !isLoadingManagement, !isLoadingRescue, !Task.isCancelled, let api else { return }
         let id = selection
         let token = self.token
         isLoadingManagement = true
         managementReady = false
+        invalidateRescueReview()
+        rescue = .init()
+        rescueExitCatalog = .init()
         bootRead = UUID()
         isLoadingBootModes = false
         detail.bootModes = .init()
@@ -268,6 +320,16 @@ final class ServiceManagementModel: ObservableObject {
         detail.bootModes.apply(result)
     }
 
+    func refreshNetwork(_ target: ServiceTarget) async {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil,
+              !isLoadingNetwork, !isWriting, !Task.isCancelled, let api else { return }
+        let id = selection // Changed by service/account switches, close and session reset.
+        let token = self.token
+        isLoadingNetwork = true
+        defer { if selection == id { isLoadingNetwork = false } }
+        _ = await read(\.network, id: id) { try await api.serviceNetwork(target, token: token) }
+    }
+
     private func reloadDetail(_ target: ServiceTarget) async {
         guard selected == target, !isLoadingDetail, !Task.isCancelled, let api else { return }
         let id = selection
@@ -281,7 +343,8 @@ final class ServiceManagementModel: ObservableObject {
         if target.kind == .dedicated {
             guard await read(\.hardware, id: id, { try await api.serviceHardware(target, token: token) }),
                   await read(\.interfaces, id: id, { try await api.serviceInterfaces(target, token: token) }) else { return }
-            _ = await read(\.network, id: id) { try await api.serviceNetwork(target, token: token) }
+            guard selection == id else { return }
+            await refreshNetwork(target)
         } else {
             _ = await read(\.os, id: id) { try await api.serviceOS(target, token: token) }
         }
@@ -304,6 +367,7 @@ final class ServiceManagementModel: ObservableObject {
             return "请重新选择账户与服务。"
         }
         if isWriting { return "正在提交操作并核对状态。" }
+        if isLoadingRescue { return "正在核对救援状态。" }
         if isLoadingAccounts || isLoadingList { return "正在刷新账户或服务列表。" }
         if let error = accounts.error ?? services.error { return "无法验证账户或服务列表。\(error.message) 请刷新。" }
         return nil
@@ -329,7 +393,7 @@ final class ServiceManagementModel: ObservableObject {
         if target.kind == .vps, row.lockStatus?.hasPrefix("locked") == true { return "VPS 已被 OVH 锁定，请在 OVH 控制台查看。" }
         switch action {
         case .reboot where target.kind == .dedicated:
-            return dedicatedRebootBlocker()
+            return rescuePendingReason(target) ?? dedicatedRebootBlocker()
         case .start, .stop, .reboot:
             guard target.kind == .vps else { return "该操作仅适用于 VPS。" }
             let requiredState = action == .start ? "stopped" : "running"
@@ -344,6 +408,7 @@ final class ServiceManagementModel: ObservableObject {
             }
             return current == enabled ? "OVH 监控已处于此状态。" : nil
         case .bootMode(let id):
+            if let reason = rescuePendingReason(target) { return reason }
             guard target.kind == .dedicated else { return "该操作仅适用于独立服务器。" }
             guard !isLoadingBootModes, detail.bootModes.error == nil, let modes = detail.bootModes.value,
                   detail.boot.error == nil, let boot = detail.boot.value, let current = boot.bootId, current > 0,
@@ -368,7 +433,7 @@ final class ServiceManagementModel: ObservableObject {
         guard ["poweron", "on", "running"].contains(boot.powerState?.lowercased() ?? "") else {
             return "仅在确认已开机时允许重启；当前电源状态：\(boot.powerState ?? "未知")。请刷新。"
         }
-        if let reboot = boot.reboot, !Self.finishedStates.contains(reboot.status?.lowercased() ?? "") {
+        if let reboot = boot.reboot, !Self.dedicatedFinishedStatesLowercased.contains(reboot.status?.lowercased() ?? "") {
             return "最近的重启任务未完成或状态未知，请刷新后核对任务。"
         }
         // boot-state can omit a failed hardReboot lookup. Check the independent task list too.
@@ -376,6 +441,9 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     private static let finishedStates: Set<String> = ["done", "cancelled", "error"]
+    // Dedicated OVH tasks also report these terminal failures. Only "done" is success.
+    private static let dedicatedFinishedStates = finishedStates.union(["ovhError", "customerError"])
+    private static let dedicatedFinishedStatesLowercased = Set(dedicatedFinishedStates.map { $0.lowercased() })
 
     private func tasksBlocker(requireFailedCount: Bool) -> String? {
         guard detail.tasks.error == nil, let tasks = detail.tasks.value,
@@ -383,7 +451,8 @@ final class ServiceManagementModel: ObservableObject {
               tasks.tasks.allSatisfy({ $0.error == nil && !($0.status ?? "").isEmpty && $0.status?.lowercased() != "unknown" }) else {
             return "任务状态不完整，请刷新并核对最近任务。"
         }
-        return tasks.tasks.allSatisfy { Self.finishedStates.contains($0.status?.lowercased() ?? "") }
+        let terminalStates = selected?.kind == .dedicated ? Self.dedicatedFinishedStatesLowercased : Self.finishedStates
+        return tasks.tasks.allSatisfy { terminalStates.contains($0.status?.lowercased() ?? "") }
             ? nil : "已有未结束或无法识别的任务。请先核对最近任务，待其结束后刷新。"
     }
 
@@ -394,6 +463,7 @@ final class ServiceManagementModel: ObservableObject {
             bootModeLabel = [mode.title, mode.description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         }
         let approval = Approval(target: selected, accountLabel: account.label, action: action, bootModeLabel: bootModeLabel)
+        invalidateRescueReview()
         approvalID = approval.id
         return approval
     }
@@ -412,6 +482,9 @@ final class ServiceManagementModel: ObservableObject {
             return
         }
         approvalID = nil
+        invalidateRescueReview()
+        rescue = .init()
+        rescueExitCatalog = .init()
         let generation = session
         let selectionID = selection
         let scopeID = scope
@@ -445,6 +518,228 @@ final class ServiceManagementModel: ObservableObject {
         if selectionID == selection { await reloadManagement(approval.target) }
     }
 
+    func invalidateRescueReview() {
+        rescueApprovalID = nil
+        rescuePreflightID = nil
+    }
+
+    private func rescuePendingReason(_ target: ServiceTarget) -> String? {
+        guard let receipt = rescueReceipt(for: target), receipt.terminalState == nil else { return nil }
+        return "上次救援操作尚未核实。请刷新救援状态，不要重复提交或手动重启。"
+    }
+
+    private struct RescueReadback {
+        let status: ServiceRescueStatus
+        let boot: ServiceBoot
+        let tasks: ServiceTasks
+        let catalog: Result<RescueExitBootCatalog, PanelError>?
+    }
+
+    private func readRescue(_ target: ServiceTarget, api: PanelAPI, token: String?,
+                            includeCatalog: Bool = true, validatingTaskIDs: Bool = false, whileCurrent: () -> Bool) async throws -> RescueReadback {
+        let tasks = try await api.serviceTasks(target, token: token, validatingRescueTaskIDs: validatingTaskIDs)
+        guard whileCurrent() else { throw CancellationError() }
+        let boot = try await api.serviceBoot(target, token: token)
+        guard whileCurrent() else { throw CancellationError() }
+        let status = try await api.serviceRescue(target, token: token)
+        guard whileCurrent(), boot.bootId == status.currentBoot,
+              let type = boot.bootType, !["", "unknown", "n/a"].contains(type.lowercased()),
+              (type == "rescue") == status.rescueConfigured else { throw PanelError.invalidResponse }
+        let catalog: Result<RescueExitBootCatalog, PanelError>?
+        if includeCatalog && status.rescueConfigured {
+            let result = await attempt { try await api.rescueExitBootCatalog(target, token: token) }
+            guard whileCurrent() else { throw CancellationError() }
+            if case .failure(let error) = result, error == .invalidSession || error == .setupRequired { throw error }
+            catalog = result.flatMap { value in
+                value.currentBootId == status.currentBoot && value.currentRescue != nil ? .success(value) : .failure(.invalidResponse)
+            }
+        } else {
+            catalog = nil
+        }
+        return RescueReadback(status: status, boot: boot, tasks: tasks, catalog: catalog)
+    }
+
+    private func applyRescueReadback(_ result: Result<RescueReadback, PanelError>) {
+        rescue.apply(result.map(\.status))
+        detail.boot.apply(result.map(\.boot))
+        detail.tasks.apply(result.map(\.tasks))
+        if case .success(let value) = result, let catalog = value.catalog {
+            rescueExitCatalog.apply(catalog)
+        } else {
+            rescueExitCatalog = .init()
+        }
+    }
+
+    func loadRescue(_ target: ServiceTarget) async {
+        guard target.kind == .dedicated, selected == target, !isWriting, !isLoadingRescue, !isLoadingManagement,
+              !isLoadingList, !Task.isCancelled, let api else { return }
+        let id = selection
+        let token = self.token
+        invalidateRescueReview()
+        approvalID = nil
+        isLoadingRescue = true
+        defer { if selection == id { isLoadingRescue = false } }
+        if services.error != nil { await reloadList() }
+        await reconcileRescue(target, selectionID: id, api: api, token: token)
+    }
+
+    private func reconcileRescue(_ target: ServiceTarget, selectionID: UUID, api: PanelAPI, token: String?) async {
+        guard selection == selectionID, !Task.isCancelled, let key = receiptKey(target) else { return }
+        let receipt = rescueReceipts[key]
+        let result = await attempt {
+            try await readRescue(target, api: api, token: token,
+                                 validatingTaskIDs: receipt?.taskID != nil) {
+                self.selection == selectionID && !Task.isCancelled
+            }
+        }
+        guard selection == selectionID, !Task.isCancelled, !expired(result) else { return }
+        applyRescueReadback(result)
+        guard case .success(let data) = result, let receipt, receipt.terminalState == nil,
+              rescueReceipts[key]?.approvalID == receipt.approvalID, let taskID = receipt.taskID else { return }
+        let matches = data.tasks.tasks.filter { $0.identifier == taskID }
+        guard matches.count == 1, let task = matches.first, task.operation == "hardReboot", task.error == nil,
+              let state = task.status, Self.dedicatedFinishedStates.contains(state) else { return }
+        if state == "done" {
+            guard data.status.currentBoot == receipt.destinationBoot,
+                  receipt.recipient.map({ data.status.rescueConfigured && Self.exact($0, data.status.rescueMail) })
+                    ?? (data.boot.bootType == "harddisk") else { return }
+        }
+        rescueReceipts[key]?.terminalState = state
+    }
+
+    func rescueBlocker(for target: ServiceTarget) -> String? {
+        guard target.kind == .dedicated, selected == target else { return "请重新选择独立服务器。" }
+        if let reason = commonUnavailableReason() { return reason }
+        if let reason = rescuePendingReason(target) { return reason }
+        if isLoadingManagement { return "正在读取救援和电源状态。" }
+        if summary(target)?.error != nil { return "面板未能读取此服务的状态，请刷新并检查 OVH 账户权限。" }
+        guard rescue.error == nil, let status = rescue.value, detail.boot.error == nil,
+              status.currentBoot == detail.boot.value?.bootId else { return "请先读取并核对救援状态。" }
+        return dedicatedRebootBlocker()
+    }
+
+    func rescueDestination(_ action: ServiceRescueAction, for target: ServiceTarget) -> Int64? {
+        guard rescueBlocker(for: target) == nil, let status = rescue.value else { return nil }
+        switch action {
+        case .enter(let id, let email):
+            guard ServiceRescueAction.validEmail(email), status.boots.contains(where: { $0.id == id }) else { return nil }
+            return id
+        case .exit(let id):
+            guard rescueExitCatalog.error == nil,
+                  exitReview(for: id, status: status, catalog: rescueExitCatalog.value) != nil else { return nil }
+            return id
+        }
+    }
+
+    private func exitReview(for id: Int64, status: ServiceRescueStatus,
+                            catalog: RescueExitBootCatalog?) -> ExitReview? {
+        guard status.rescueConfigured, let catalog, let current = catalog.currentRescue,
+              current.id == status.currentBoot, let disk = catalog.disks.first(where: { $0.id == id }) else { return nil }
+        return ExitReview(current: current, disk: disk)
+    }
+
+    func prepareRescue(_ action: ServiceRescueAction, for target: ServiceTarget) -> RescueApproval? {
+        guard let destination = rescueDestination(action, for: target), let status = rescue.value,
+              let account = accounts.value?.first(where: { $0.id == target.accountID }) else { return nil }
+        let review: ExitReview?
+        if case .exit = action {
+            review = exitReview(for: destination, status: status, catalog: rescueExitCatalog.value)
+        } else {
+            review = nil
+        }
+        let approval = RescueApproval(target: target, accountLabel: account.label, action: action,
+                                      status: status, destinationBoot: destination, exitReview: review)
+        approvalID = nil
+        rescueApprovalID = approval.id
+        rescuePreflightMessage = nil
+        return approval
+    }
+
+    func cancelRescue(_ approval: RescueApproval) {
+        if rescueApprovalID == approval.id { rescueApprovalID = nil }
+        if rescuePreflightID == approval.id { rescuePreflightID = nil }
+    }
+
+    func canConfirmRescue(_ approval: RescueApproval) -> Bool {
+        rescueApprovalID == approval.id && rescue.value == approval.status &&
+            rescueDestination(approval.action, for: approval.target) == approval.destinationBoot
+    }
+
+    func confirmRescue(_ approval: RescueApproval) async {
+        guard canConfirmRescue(approval), !Task.isCancelled, let api, let key = receiptKey(approval.target) else {
+            cancelRescue(approval)
+            return
+        }
+        let generation = session
+        let id = selection
+        let target = approval.target
+        let token = self.token
+        rescueApprovalID = nil
+        rescuePreflightID = approval.id
+        isWriting = true
+        defer {
+            if session == generation { isWriting = false }
+            if rescuePreflightID == approval.id { rescuePreflightID = nil }
+        }
+        let preflight = await attempt {
+            try await readRescue(target, api: api, token: token, includeCatalog: approval.exitReview != nil) {
+                self.selection == id && self.rescuePreflightID == approval.id && !Task.isCancelled
+            }
+        }
+        guard selection == id, rescuePreflightID == approval.id, !Task.isCancelled, !expired(preflight),
+              !isLoadingAccounts, !isLoadingList else { return }
+        applyRescueReadback(preflight)
+        guard case .success(let data) = preflight else {
+            if case .failure(let error) = preflight { rescuePreflightMessage = "无法复核救援状态，未提交。\(error.message)" }
+            return
+        }
+        guard data.status == approval.status else {
+            rescuePreflightMessage = "启动配置或救援选项已变化，未提交。请刷新后重新核对。"
+            return
+        }
+        if let reviewed = approval.exitReview {
+            guard let result = data.catalog, case .success(let catalog) = result,
+                  exitReview(for: approval.destinationBoot, status: data.status, catalog: catalog) == reviewed else {
+                rescuePreflightMessage = "无法复核已选硬盘或当前救援启动项，未提交。请重新读取并核对。"
+                return
+            }
+        }
+        if let reason = dedicatedRebootBlocker() {
+            rescuePreflightMessage = "未提交。\(reason)"
+            return
+        }
+        rescuePreflightID = nil
+        let recipient: String?
+        if case .enter(_, let email) = approval.action { recipient = email } else { recipient = nil }
+        rescueReceipts[key] = RescueReceipt(approvalID: approval.id, actionTitle: approval.action.title,
+                                           destinationBoot: approval.destinationBoot, recipient: recipient)
+        rescue = .init()
+        rescueExitCatalog = .init()
+        detail.boot = .init()
+        detail.bootModes = .init()
+        detail.tasks = .init()
+        let result = await attempt {
+            try await api.applyRescue(approval.action, to: target, expectedBoot: approval.status.currentBoot,
+                                      destinationBoot: approval.destinationBoot, token: token)
+        }
+        if rescueReceipts[key]?.approvalID == approval.id {
+            switch result {
+            case .failure(.rescueBootChanged):
+                rescueReceipts.removeValue(forKey: key)
+            case .success(let taskID):
+                rescueReceipts[key]?.responded = true
+                rescueReceipts[key]?.taskID = taskID
+            case .failure(let error):
+                rescueReceipts[key]?.responded = true
+                rescueReceipts[key]?.error = error
+            }
+        }
+        guard session == generation, !expired(result), selection == id, !Task.isCancelled else { return }
+        if case .failure(.rateLimited) = result { return }
+        if case .failure(.rescueBootChanged) = result { rescuePreflightMessage = PanelError.rescueBootChanged.message }
+        await reconcileRescue(target, selectionID: id, api: api, token: token)
+    }
+
     func loadSnapshots(_ target: ServiceTarget) async {
         guard selected == target, target.kind == .vps, !isLoadingSnapshot,
               !isWriting, !Task.isCancelled, let api else { return }
@@ -459,7 +754,7 @@ final class ServiceManagementModel: ObservableObject {
     }
 
     private func readSnapshotAndReconcile(_ target: ServiceTarget, selectionID: UUID, api: PanelAPI, token: String?) async {
-        guard selection == selectionID, !Task.isCancelled, let key = snapshotReceiptKey(target) else { return }
+        guard selection == selectionID, !Task.isCancelled, let key = receiptKey(target) else { return }
         let receipt = snapshotReceipts[key]
         var terminalState: String?
         if let taskID = receipt?.taskID {
@@ -500,6 +795,33 @@ final class ServiceManagementModel: ObservableObject {
         snapshotNotice = .reconciled(receipt.approval.action, taskID: receipt.taskID, state: terminalState)
     }
 
+    func clearInterventions(for target: ServiceTarget) {
+        guard target.kind == .dedicated, selected == target else { return }
+        interventionRead = UUID()
+        interventionHistory = .idle
+    }
+
+    func loadInterventions(_ target: ServiceTarget) async {
+        guard target.kind == .dedicated, selected == target, summary(target) != nil,
+              !Task.isCancelled, let api else { return }
+        if case .loading = interventionHistory { return }
+        let id = selection
+        let request = interventionRead
+        interventionHistory = .loading
+        let result = await attempt { try await api.serviceInterventions(target, token: token) }
+        // Check selection and page generation before handling even an authentication error.
+        guard selection == id, interventionRead == request else { return }
+        if Task.isCancelled {
+            interventionHistory = .idle
+            return
+        }
+        guard !expired(result) else { return }
+        switch result {
+        case .success(let history): interventionHistory = .loaded(history)
+        case .failure(let error): interventionHistory = .failed(error)
+        }
+    }
+
     func loadAutomatedBackup(_ target: ServiceTarget) async {
         guard selected == target, target.kind == .vps, !isLoadingBackup,
               !Task.isCancelled, let api else { return }
@@ -515,7 +837,7 @@ final class ServiceManagementModel: ObservableObject {
         guard target.kind == .vps, selected == target else { return "请重新选择 VPS。" }
         if let reason = commonUnavailableReason() { return reason }
         if isLoadingSnapshot { return "正在读取快照。" }
-        if let key = snapshotReceiptKey(target), snapshotReceipts[key] != nil {
+        if let key = receiptKey(target), snapshotReceipts[key] != nil {
             return "上次快照写入尚未核实。请刷新核对任务或快照结果；不要重试提交。"
         }
         if snapshot.error != nil || snapshot.value == nil { return "无法确认快照状态，请刷新。" }
@@ -551,7 +873,7 @@ final class ServiceManagementModel: ObservableObject {
 
     func confirmSnapshot(_ approval: SnapshotApproval) async {
         guard canConfirmSnapshot(approval), !Task.isCancelled,
-              let api, let key = snapshotReceiptKey(approval.target) else {
+              let api, let key = receiptKey(approval.target) else {
             cancelSnapshot(approval)
             return
         }

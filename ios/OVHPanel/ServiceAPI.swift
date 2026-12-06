@@ -67,30 +67,159 @@ struct ServiceInterfaces: Decodable {
     let failedCount: Int?
 }
 
+// Network specifications are a vendor projection. A field with a missing or
+// unexpected value must not discard the other fields or imply unsupported/zero.
+private extension KeyedDecodingContainer {
+    func networkField<T: Decodable>(_ key: Key) -> T? { try? decode(T.self, forKey: key) }
+}
+
 struct ServiceNetwork: Decodable {
     struct Rate: Decodable {
         let text: String?
+        let unitIsPrivate: Bool
+
         init(from decoder: Decoder) throws {
             let container = try decoder.singleValueContainer()
-            if let bps = try? container.decode(Double.self) {
+            if let bps = try? container.decode(Double.self), bps >= 0, bps.isFinite {
+                unitIsPrivate = false
                 if bps >= 1_000_000_000 { text = "\((bps / 1_000_000_000).formatted()) Gbps" }
                 else if bps >= 1_000_000 { text = "\((bps / 1_000_000).formatted()) Mbps" }
                 else { text = "\(bps.formatted()) bps" }
             } else {
                 let quantity = try container.decode(ServiceHardware.Quantity.self)
-                text = quantity.text ?? quantity.value.map { $0.formatted() }
+                let units = ["bps", "Kbps", "Mbps", "Gbps", "Tbps", "kb/s", "Mb/s", "Gb/s", "Tb/s", "bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"]
+                unitIsPrivate = quantity.unit.map { !$0.isEmpty && !units.contains($0) } ?? false
+                text = quantity.value.flatMap { $0 >= 0 && $0.isFinite ? quantity.text ?? $0.formatted() : nil }
+            }
+        }
+    }
+    struct TrafficSize: Decodable {
+        let text: String?
+        let unitIsPrivate: Bool
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let bytes = try? container.decode(Decimal.self), bytes >= 0 {
+                unitIsPrivate = false
+                text = "\(bytes.formatted()) B"
+            } else {
+                let quantity = try container.decode(ServiceHardware.Quantity.self)
+                let units = ["B", "KB", "MB", "GB", "TB", "PB", "KiB", "MiB", "GiB", "TiB", "PiB"]
+                unitIsPrivate = quantity.unit.map { !units.contains($0) } ?? false
+                text = quantity.value.flatMap { $0 >= 0 && $0.isFinite ? quantity.text : nil }
             }
         }
     }
     struct Bandwidth: Decodable {
         let OvhToInternet, InternetToOvh, OvhToOvh: Rate?
         let type: String?
+        private enum Keys: CodingKey { case OvhToInternet, InternetToOvh, OvhToOvh, type }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            OvhToInternet = fields.networkField(.OvhToInternet)
+            InternetToOvh = fields.networkField(.InternetToOvh)
+            OvhToOvh = fields.networkField(.OvhToOvh)
+            type = fields.networkField(.type)
+        }
     }
-    struct Route: Decodable { let ip, gateway, network: String? }
-    struct Routing: Decodable { let ipv4, ipv6: Route? }
+    struct Route: Decodable {
+        let ip, gateway, network: String?
+        private enum Keys: CodingKey { case ip, gateway, network }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            ip = fields.networkField(.ip)
+            gateway = fields.networkField(.gateway)
+            network = fields.networkField(.network)
+        }
+    }
+    struct Routing: Decodable {
+        let ipv4, ipv6: Route?
+        private enum Keys: CodingKey { case ipv4, ipv6 }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            ipv4 = fields.networkField(.ipv4)
+            ipv6 = fields.networkField(.ipv6)
+        }
+    }
+    struct Switching: Decodable { let name: String? }
+    struct OLA: Decodable {
+        let available: Bool?
+        let supportedModes: [String]?
+        private enum Keys: CodingKey { case available, supportedModes }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            available = fields.networkField(.available)
+            supportedModes = fields.networkField(.supportedModes)
+        }
+    }
+    struct VMAC: Decodable {
+        let supported: Bool?
+        let quota: Int?
+        private enum Keys: CodingKey { case supported, quota }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            supported = fields.networkField(.supported)
+            let value: Int? = fields.networkField(.quota)
+            quota = value.flatMap { $0 >= 0 ? $0 : nil }
+        }
+    }
+    struct VRack: Decodable {
+        let bandwidth: Rate?
+        let type: String?
+        private enum Keys: CodingKey { case bandwidth, type }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            bandwidth = fields.networkField(.bandwidth)
+            type = fields.networkField(.type)
+        }
+    }
+    struct Traffic: Decodable {
+        let inputQuotaSize, outputQuotaSize: TrafficSize?
+        let isThrottled: Bool?
+        let resetQuotaDate: String?
+        private enum Keys: CodingKey { case inputQuotaSize, outputQuotaSize, isThrottled, resetQuotaDate }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            inputQuotaSize = fields.networkField(.inputQuotaSize)
+            outputQuotaSize = fields.networkField(.outputQuotaSize)
+            isThrottled = fields.networkField(.isThrottled)
+            resetQuotaDate = fields.networkField(.resetQuotaDate)
+        }
+    }
+
     let bandwidth: Bandwidth?
     let connection: Rate?
     let routing: Routing?
+    let switching: Switching?
+    let ola: OLA?
+    let vmac: VMAC?
+    let vrack: VRack?
+    let traffic: Traffic?
+
+    private enum Keys: CodingKey { case bandwidth, connection, routing, switching, ola, vmac, vrack, traffic }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        bandwidth = fields.networkField(.bandwidth)
+        connection = fields.networkField(.connection)
+        routing = fields.networkField(.routing)
+        switching = fields.networkField(.switching)
+        ola = fields.networkField(.ola)
+        vmac = fields.networkField(.vmac)
+        vrack = fields.networkField(.vrack)
+        traffic = fields.networkField(.traffic)
+    }
+
+    var hasValues: Bool {
+        let strings = [connection?.text, bandwidth?.type, bandwidth?.OvhToInternet?.text,
+                       bandwidth?.InternetToOvh?.text, bandwidth?.OvhToOvh?.text,
+                       routing?.ipv4?.ip, routing?.ipv4?.gateway, routing?.ipv4?.network,
+                       routing?.ipv6?.ip, routing?.ipv6?.gateway, routing?.ipv6?.network,
+                       switching?.name, vrack?.type, vrack?.bandwidth?.text,
+                       traffic?.inputQuotaSize?.text, traffic?.outputQuotaSize?.text, traffic?.resetQuotaDate]
+        return strings.compactMap { $0 }.contains { !$0.isEmpty && $0 != "N/A" } ||
+            ola?.available != nil || ola?.supportedModes != nil || vmac?.supported != nil ||
+            vmac?.quota != nil || traffic?.isThrottled != nil
+    }
 }
 
 struct ServiceBoot: Decodable {
@@ -122,6 +251,47 @@ struct ServiceOS: Decodable {
     private enum CodingKeys: CodingKey { case currentOS }
 }
 
+struct ServiceInterventionHistory: Decodable {
+    struct Entry: Decodable {
+        private struct WireID: Decodable {
+            let text: String
+            init(from decoder: Decoder) throws {
+                let value = try decoder.singleValueContainer()
+                if let string = try? value.decode(String.self) { text = string }
+                else { text = String(try value.decode(Int64.self)) }
+            }
+        }
+
+        private let id, interventionId: WireID?
+        let type, status, description, expectedEndDate: String?
+
+        var displayID: String? {
+            [interventionId?.text, id?.text].compactMap { $0 }.first { !$0.isEmpty }
+        }
+    }
+
+    let interventions: [Entry]
+    let failed: Int?
+    var partial: Bool { failed != nil }
+
+    private enum CodingKeys: CodingKey { case interventions, partial, failed, error }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        interventions = try fields.decode([Entry].self, forKey: .interventions)
+        if fields.contains(.partial) {
+            let partial = try fields.decode(Bool.self, forKey: .partial)
+            let count = try fields.decode(Int.self, forKey: .failed)
+            guard partial, count > 0, !interventions.isEmpty else { throw PanelError.invalidResponse }
+            failed = count
+        } else {
+            guard !fields.contains(.failed), !fields.contains(.error) else { throw PanelError.invalidResponse }
+            failed = nil
+        }
+        // The partial response's upstream diagnostic may contain identifiers. Never retain it.
+    }
+}
+
 struct ServiceTasks: Decodable {
     struct Entry: Decodable {
         let identifier: String
@@ -141,6 +311,58 @@ struct ServiceTasks: Decodable {
     }
     let tasks: [Entry]
     let failed: Int?
+}
+
+struct ServiceRescueStatus: Decodable, Equatable {
+    struct Boot: Decodable, Equatable, Identifiable {
+        let bootId: Int64
+        let bootType: String
+        let kernel, description: String?
+        var id: Int64 { bootId }
+        var title: String { ["#\(id)", kernel, description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+    }
+    let currentBoot: Int64
+    let rescueConfigured: Bool
+    let rescueMail: String
+    let boots: [Boot]
+}
+
+struct RescueExitBootCatalog: Decodable {
+    struct Boot: Decodable, Equatable, Identifiable {
+        let id: Int64
+        let bootType: String
+        let description, kernel, error: String?
+        let isCurrent: Bool
+        var title: String { ["#\(id)", kernel, description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+    }
+    let currentBootId: Int64
+    let boots: [Boot]
+
+    var currentRescue: Boot? {
+        boots.first { $0.isCurrent && $0.id == currentBootId && $0.error == nil && $0.bootType == "rescue" }
+    }
+    var disks: [Boot] {
+        boots.filter { !$0.isCurrent && $0.id != currentBootId && $0.error == nil && $0.bootType == "harddisk" }
+    }
+}
+
+enum ServiceRescueAction: Equatable {
+    case enter(bootID: Int64, email: String)
+    case exit(bootID: Int64)
+
+    var title: String {
+        switch self {
+        case .exit: return "退出救援并重启"
+        case .enter: return "进入救援并重启"
+        }
+    }
+
+    static func validEmail(_ email: String) -> Bool {
+        // Accept a conservative bare-address subset of Go's net/mail parser.
+        email.utf8.count <= 254 && email.range(
+            of: #"\A[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+\z"#,
+            options: .regularExpression) != nil
+    }
 }
 
 enum ServiceAction: Equatable {
@@ -391,6 +613,7 @@ extension PanelAPI {
         return result.serviceInfo
     }
     func serviceNetwork(_ target: ServiceTarget, token: String?) async throws -> ServiceNetwork {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
         let result: NetworkEnvelope = try await serviceRead(target, "network-specs", token: token)
         return result.network
     }
@@ -411,6 +634,131 @@ extension PanelAPI {
         guard Set(result.bootModes.map(\.id)).count == result.bootModes.count else { throw PanelError.invalidResponse }
         return result
     }
+    private struct RescueBody: Encodable {
+        let confirm = true
+        let expectedBoot: Int64
+        let bootId: Int64
+        let email: String
+    }
+
+    private struct RescueExitBody: Encodable {
+        let confirm = true
+        let expectedBoot, bootId: Int64
+    }
+
+    private struct RescueExitAck: Decodable {
+        let success, bootChanged: Bool
+        let bootId: Int64
+        let code: String?
+        let task: TaskID?
+        struct TaskID: Decodable { let taskId: Int64 }
+    }
+
+    func rescueExitBootCatalog(_ target: ServiceTarget, token: String?) async throws -> RescueExitBootCatalog {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        let catalog: RescueExitBootCatalog = try await serviceRead(target, "boot", token: token)
+        guard catalog.currentBootId > 0, Set(catalog.boots.map(\.id)).count == catalog.boots.count,
+              catalog.boots.allSatisfy({ $0.id > 0 && $0.isCurrent == ($0.id == catalog.currentBootId) }) else {
+            throw PanelError.invalidResponse
+        }
+        return catalog
+    }
+
+    private struct RescueAck: Decodable {
+        let bootId: Int64
+        let task: TaskID?
+        struct TaskID: Decodable {
+            let taskId: Int64
+        }
+    }
+
+    func serviceRescue(_ target: ServiceTarget, token: String?) async throws -> ServiceRescueStatus {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        let status: ServiceRescueStatus = try await serviceRead(target, "rescue", token: token)
+        guard status.currentBoot > 0, status.boots.allSatisfy({ $0.id > 0 && $0.bootType == "rescue" }),
+              Set(status.boots.map(\.id)).count == status.boots.count,
+              status.rescueConfigured == status.boots.contains(where: { $0.id == status.currentBoot }) else {
+            throw PanelError.invalidResponse
+        }
+        return status
+    }
+
+    func applyRescue(_ action: ServiceRescueAction, to target: ServiceTarget, expectedBoot: Int64,
+                     destinationBoot: Int64, token: String?) async throws -> String? {
+        guard target.kind == .dedicated, expectedBoot > 0, destinationBoot > 0 else { throw PanelError.invalidResponse }
+        if case .exit(let id) = action {
+            guard id == destinationBoot, id != expectedBoot else { throw PanelError.invalidResponse }
+            return try await applyRescueExit(to: target, expectedBoot: expectedBoot, bootID: id, token: token)
+        }
+        guard case .enter(let id, let email) = action, id == destinationBoot,
+              ServiceRescueAction.validEmail(email) else { throw PanelError.invalidResponse }
+        let body = RescueBody(expectedBoot: expectedBoot, bootId: id, email: email)
+        let response: ServiceEnvelope<RescueAck> = try await send(servicePath(target, "rescue"), token: token,
+            method: "POST", body: JSONEncoder().encode(body), query: scope(target.accountID),
+            inspect: { _, data in
+                let fields = try Self.rescueJSONFields(data)
+                guard Self.rescuePositiveInteger(fields["bootId"]) == destinationBoot else { throw PanelError.invalidResponse }
+                if let task = fields["task"] as? [String: Any] {
+                    guard Self.rescuePositiveInteger(task["taskId"]) != nil else { throw PanelError.invalidResponse }
+                }
+            }, mapHTTPError: { status, code, _ in
+                // Only this operation's explicit prewrite check carries the no-write guarantee.
+                (status == 409 || status == 502) && code == "RESCUE_BOOT_CHANGED" ? .rescueBootChanged : nil
+            })
+        guard response.value.bootId == destinationBoot else { throw PanelError.invalidResponse }
+        return response.value.task.map { String($0.taskId) }
+    }
+
+    private func applyRescueExit(to target: ServiceTarget, expectedBoot: Int64, bootID: Int64, token: String?) async throws -> String {
+        let body = RescueExitBody(expectedBoot: expectedBoot, bootId: bootID)
+        let ack: RescueExitAck = try await send(servicePath(target, "rescue/exit/v2"), token: token,
+            method: "POST", body: JSONEncoder().encode(body), query: scope(target.accountID),
+            inspect: { response, data in
+                guard response.statusCode == 200 else { throw PanelError.invalidResponse }
+                let fields = try Self.rescueJSONFields(data)
+                guard Self.rescuePositiveInteger(fields["bootId"]) == bootID else { throw PanelError.invalidResponse }
+                if let task = fields["task"] as? [String: Any] {
+                    guard Self.rescuePositiveInteger(task["taskId"]) != nil else { throw PanelError.invalidResponse }
+                }
+            }, mapHTTPError: { status, code, data in
+                switch (status, code) {
+                case (404, _): return .rescueExitUnavailable
+                case (400, "RESCUE_EXIT_INVALID_REQUEST"), (412, "NO_OVH_ACCOUNT"),
+                     (409, "RESCUE_EXIT_BOOT_CHANGED"), (409, "RESCUE_EXIT_SOURCE_NOT_RESCUE"),
+                     (409, "RESCUE_EXIT_TARGET_NOT_HARDDISK"), (502, "RESCUE_EXIT_PREFLIGHT_FAILED"):
+                    return .rescueBootChanged
+                case (502, "RESCUE_EXIT_BOOT_WRITE_FAILED"): return .rescueExitBootWriteFailed
+                case (502, "RESCUE_EXIT_REBOOT_UNTRACKABLE"), (502, "RESCUE_EXIT_REBOOT_FAILED"):
+                    guard let receipt = try? JSONDecoder().decode(RescueExitAck.self, from: data),
+                          let fields = try? Self.rescueJSONFields(data), Self.rescuePositiveInteger(fields["bootId"]) == bootID,
+                          !receipt.success, receipt.bootChanged, receipt.bootId == bootID, receipt.task == nil else {
+                        return .invalidResponse
+                    }
+                    return code == "RESCUE_EXIT_REBOOT_UNTRACKABLE" ? .rescueExitUntrackable : .rescueExitRebootFailed
+                default: return nil
+                }
+            })
+        guard ack.success, ack.bootChanged, ack.bootId == bootID else { throw PanelError.invalidResponse }
+        if ack.code == "RESCUE_EXIT_REBOOT_ALREADY_REQUESTED", ack.task == nil { throw PanelError.rescueExitAlreadyRequested }
+        guard ack.code == nil, let id = ack.task?.taskId, id > 0 else { throw PanelError.invalidResponse }
+        return String(id)
+    }
+
+    private static func rescueJSONFields(_ data: Data) throws -> [String: Any] {
+        guard let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw PanelError.invalidResponse
+        }
+        return fields
+    }
+
+    private static func rescuePositiveInteger(_ field: Any?) -> Int64? {
+        // JSONDecoder can round non-integer number tokens when decoding Int64.
+        // Check the JSON number's representation before accepting its exact value.
+        guard let number = field as? NSNumber, ["s", "i", "l", "q", "S", "I", "L", "Q"].contains(String(cString: number.objCType)),
+              let value = Int64(number.stringValue), value > 0 else { return nil }
+        return value
+    }
+
     func serviceMonitoring(_ target: ServiceTarget, token: String?) async throws -> Bool {
         let result: MonitoringEnvelope = try await serviceRead(target, "monitoring", token: token)
         return result.monitoring
@@ -418,8 +766,21 @@ extension PanelAPI {
     func serviceOS(_ target: ServiceTarget, token: String?) async throws -> ServiceOS {
         try await serviceRead(target, "current-os", token: token)
     }
-    func serviceTasks(_ target: ServiceTarget, token: String?) async throws -> ServiceTasks {
-        try await serviceRead(target, "tasks", token: token)
+    func serviceInterventions(_ target: ServiceTarget, token: String?) async throws -> ServiceInterventionHistory {
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        return try await serviceRead(target, "interventions", token: token)
+    }
+
+    func serviceTasks(_ target: ServiceTarget, token: String?, validatingRescueTaskIDs: Bool = false) async throws -> ServiceTasks {
+        guard validatingRescueTaskIDs else { return try await serviceRead(target, "tasks", token: token) }
+        guard target.kind == .dedicated else { throw PanelError.invalidResponse }
+        let result: ServiceEnvelope<ServiceTasks> = try await send(servicePath(target, "tasks"), token: token, query: scope(target.accountID),
+            inspect: { _, data in
+                let fields = try Self.rescueJSONFields(data)
+                guard let rows = fields["tasks"] as? [[String: Any]],
+                      rows.allSatisfy({ Self.rescuePositiveInteger($0["taskId"]) != nil }) else { throw PanelError.invalidResponse }
+            })
+        return result.value
     }
 
     func applyServiceAction(_ action: ServiceAction, to target: ServiceTarget, token: String?) async throws -> String? {

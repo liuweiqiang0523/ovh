@@ -348,6 +348,25 @@ func ExitRescue(state *app.State) gin.HandlerFunc {
 	}
 }
 
+// ExitRescueV2 POST /api/server-control/:service_name/rescue/exit/v2
+func ExitRescueV2(state *app.State) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		svc := c.Param("service_name")
+		serveRescueExitV2(c.Writer, c.Request, svc, func(accountID string) (rescueExitClient, error) {
+			account, ok := state.FindAccount(accountID)
+			if !ok {
+				return nil, fmt.Errorf("OVH account not found")
+			}
+			// Pin both the upstream client and the boot-change record to this account snapshot.
+			c.Set("ovh-account-snapshot", account)
+			return state.OVH.IsolatedClientForAccount(account)
+		}, func(bootID int64) {
+			recordBootChange(state, c, svc, bootID)
+			state.Logger.Info(fmt.Sprintf("服务器 %s 退出救援: 已写入硬盘启动项(bootId=%d)", svc, bootID), "server_control")
+		}, ovh.IsRebootAlreadyRequested)
+	}
+}
+
 // checkRescueBoot 发现确认期间启动配置发生变化时停止,避免按过期页面重启。
 func checkRescueBoot(c *gin.Context, client *ovhsdk.Client, svc string, expected *int64) bool {
 	if expected == nil { // 兼容已有 API 客户端;新界面始终携带已确认的 bootId。

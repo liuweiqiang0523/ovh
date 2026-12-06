@@ -16,7 +16,14 @@ func testServiceFixtures() async throws {
     var revoked = false
     var slowIP: CheckedContinuation<Void, Never>?
     var holdIP = false
+    var networkReads: [(account: String, path: String)] = []
+    var nextNetworkBody = #"{"success":true,"network":{"connection":1000000000,"bandwidth":{"OvhToInternet":{"value":1000,"unit":"Mbps"}},"routing":{"ipv6":{"gateway":"2001:db8::1"}},"switching":{"name":"switch.fixture.test"},"ola":{"available":false,"supportedModes":["fixture-mode"]},"vmac":{"supported":true,"quota":0},"vrack":{"type":"fixture-type","bandwidth":0},"traffic":{"inputQuotaSize":0,"outputQuotaSize":{"value":25,"unit":"TB"},"isThrottled":false,"resetQuotaDate":"2030-01-01T00:00:00Z"}}}"#
+    var nextNetworkStatus = 200
+    var holdNextNetwork = false
+    var slowNetwork: CheckedContinuation<Void, Never>?
+    var requests: [URLRequest] = []
     let client = PanelAPI(address: address) { req in
+        requests.append(req)
         let url = req.url!
         let path = url.path
         let account = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
@@ -74,7 +81,15 @@ func testServiceFixtures() async throws {
         case ("GET", _) where path.hasSuffix("/monitoring"):
             body = writes.contains { $0.url?.path.hasSuffix("/monitoring") == true } ? #"{"success":true,"monitoring":false}"# : #"{"success":true,"monitoring":true}"#
         case ("GET", _) where path.hasSuffix("/network-specs"):
-            body = #"{"success":true,"network":{"connection":1000000000,"bandwidth":{"OvhToInternet":{"value":1000,"unit":"Mbps"}},"routing":{"ipv6":{"gateway":"2001:db8::1"}}}}"#
+            expect(req.httpBody == nil && req.httpBodyStream == nil, "network specifications are bodyless GETs")
+            expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "account", value: account!)], "one explicit account on the network specifications request")
+            networkReads.append((account!, path))
+            status = nextNetworkStatus
+            body = nextNetworkBody
+            if holdNextNetwork {
+                holdNextNetwork = false
+                await withCheckedContinuation { slowNetwork = $0 }
+            }
         case ("GET", _) where path.hasSuffix("/network-interfaces"):
             body = #"{"success":true,"interfaces":[{"mac":"02:00:00:00:00:01","_detailError":"redacted"}],"failedCount":1}"#
         case ("GET", _) where path.hasSuffix("/ips"):
@@ -107,6 +122,102 @@ func testServiceFixtures() async throws {
     expect(model.detail.hardware.value?.diskGroups?.first?.diskSize?.value == 960, "dedicated hardware")
     expect(model.detail.network.value?.routing?.ipv6?.gateway == "2001:db8::1", "dedicated network")
     expect(model.detail.network.value?.connection?.text?.contains("Gbps") == true, "bare numeric bandwidth")
+    let specs = model.detail.network.value
+    expect(networkReads.count == 1 && networkReads.last?.account == "fixture-a" && networkReads.last?.path == "/api/server-control/ns.fixture.test/network-specs", "initial specs use the exact selected service and account")
+    expect(specs?.switching?.name == "switch.fixture.test" && specs?.ola?.available == false && specs?.ola?.supportedModes == ["fixture-mode"], "switch and OLA fields")
+    expect(specs?.vmac?.supported == true && specs?.vmac?.quota == 0 && specs?.vrack?.type == "fixture-type" && specs?.vrack?.bandwidth?.text == "0 bps", "vMAC and vRack fields preserve zero")
+    expect(specs?.traffic?.inputQuotaSize?.text == "0 B" && specs?.traffic?.outputQuotaSize?.text == "25 TB" && specs?.traffic?.isThrottled == false && specs?.traffic?.resetQuotaDate == "2030-01-01T00:00:00Z", "traffic fields preserve units, zero and explicit false")
+    let defaultsName = "ovh-network-specs-fixtures-\(UUID())"
+    let defaults = UserDefaults(suiteName: defaultsName)!
+    defer { defaults.removePersistentDomain(forName: defaultsName) }
+    let privacy = NetworkPrivacy(defaults: defaults)
+    let ordinaryRate = specs?.bandwidth?.OvhToInternet
+    expect(ordinaryRate?.unitIsPrivate == false && ordinaryRate?.text?.hasSuffix(" Mbps") == true,
+           "ordinary units can stay visible with privacy enabled")
+    let unusualUnits = try JSONDecoder().decode(ServiceNetwork.self, from: Data(#"{"connection":{"value":1,"unit":"node.fixture.test"},"traffic":{"outputQuotaSize":{"value":2,"unit":"2001:db8::1"}}}"#.utf8))
+    let privateRate = unusualUnits.connection
+    let privateQuota = unusualUnits.traffic?.outputQuotaSize
+    let beforePrivacyToggle = requests.count
+    expect(privacy.hidden && privateRate?.unitIsPrivate == true && privateQuota?.unitIsPrivate == true &&
+           privacy.identifier(privateRate?.text) == "已隐藏" && privacy.identifier(privateQuota?.text) == "已隐藏" &&
+           privacy.identifier(specs?.switching?.name) == "已隐藏" && privacy.identifier(specs?.routing?.ipv6?.gateway) == "已隐藏",
+           "arbitrary units and network identifiers use the shared mask")
+    privacy.hidden = false
+    expect(privacy.identifier(privateRate?.text) == "1 node.fixture.test" &&
+           privacy.identifier(privateQuota?.text) == "2 2001:db8::1" && requests.count == beforePrivacyToggle,
+           "local privacy does not change transport")
+    let fullNetworkBody = nextNetworkBody
+    nextNetworkBody = #"{"success":true,"network":{"connection":0,"bandwidth":null,"ola":{"supportedModes":[]},"vmac":{"supported":false,"quota":null},"vrack":{"bandwidth":{"unit":"Mbps"}},"switching":null,"traffic":{"inputQuotaSize":null,"outputQuotaSize":"bad","isThrottled":"bad"}}}"#
+    let beforeRefresh = requests.count
+    await model.refreshNetwork(dedicated)
+    let partial = model.detail.network.value
+    expect(requests.count == beforeRefresh + 1 && networkReads.count == 2 && networkReads.last?.account == "fixture-a", "refresh uses only the scoped specs GET")
+    expect(partial?.hasValues == true && partial?.connection?.text == "0 bps" && partial?.routing == nil && partial?.switching == nil, "partial payload retains usable fields")
+    expect(partial?.ola?.available == nil && partial?.ola?.supportedModes == [] && partial?.vmac?.supported == false && partial?.vmac?.quota == nil && partial?.vrack?.bandwidth?.text == nil, "unknown, false and empty collection are distinct")
+    expect(partial?.traffic != nil && partial?.traffic?.inputQuotaSize == nil && partial?.traffic?.outputQuotaSize == nil && partial?.traffic?.isThrottled == nil && partial?.traffic?.resetQuotaDate == nil, "missing and incompatible traffic fields remain unknown")
+    nextNetworkBody = #"{"success":true,"network":{"traffic":{},"ola":null}}"#
+    await model.refreshNetwork(dedicated)
+    expect(model.detail.network.value?.hasValues == false && model.detail.network.error == nil, "empty specs are not a load failure")
+    nextNetworkStatus = 500
+    await model.refreshNetwork(dedicated)
+    expect(model.detail.network.error == .http(500) && model.detail.network.value?.hasValues == false, "failed refresh preserves and marks previous data")
+    nextNetworkStatus = 200
+    nextNetworkBody = fullNetworkBody
+    await model.refreshNetwork(dedicated)
+    expect(model.detail.network.error == nil && model.detail.network.value?.hasValues == true, "a fresh read clears the error")
+    let beforeInvalidTargets = requests.count
+    for invalid in [ServiceTarget(accountID: "", kind: .dedicated, name: dedicated.name),
+                    ServiceTarget(accountID: "fixture-a", kind: .vps, name: dedicated.name),
+                    ServiceTarget(accountID: "fixture-a", kind: .dedicated, name: "../list")] {
+        do { _ = try await client.serviceNetwork(invalid, token: "fixture-session"); fatalError("accepted invalid spec target") }
+        catch let error as PanelError { expect(error == .invalidResponse, "invalid spec target is rejected before transport") }
+    }
+    await model.refreshNetwork(ServiceTarget(accountID: "fixture-a", kind: .dedicated, name: "NS.fixture.test"))
+    await model.refreshNetwork(ServiceTarget(accountID: "fixture-b", kind: .dedicated, name: dedicated.name))
+    expect(requests.count == beforeInvalidTargets, "no fallback for a wrong account or case-distinct service")
+
+    holdNextNetwork = true
+    let staleSpecs = Task { await model.refreshNetwork(dedicated) }
+    while slowNetwork == nil { await Task.yield() }
+    await model.select(accountID: "fixture-b", kind: .dedicated)
+    let sameNameOtherAccount = model.target(for: dedicated.name)!
+    nextNetworkBody = #"{"success":true,"network":{"connection":0}}"#
+    await model.open(sameNameOtherAccount)
+    slowNetwork?.resume()
+    slowNetwork = nil
+    await staleSpecs.value
+    expect(networkReads.last?.account == "fixture-b" && networkReads.last?.path == "/api/server-control/ns.fixture.test/network-specs" && model.detail.network.value?.connection?.text == "0 bps", "late specs cannot cross accounts with the same service name")
+
+    holdNextNetwork = true
+    let beforeClose = Task { await model.refreshNetwork(sameNameOtherAccount) }
+    while slowNetwork == nil { await Task.yield() }
+    let beforeDuplicate = requests.count
+    await model.refreshNetwork(sameNameOtherAccount)
+    expect(requests.count == beforeDuplicate, "overlapping refreshes do not duplicate the GET")
+    model.close(sameNameOtherAccount)
+    nextNetworkBody = fullNetworkBody
+    await model.open(sameNameOtherAccount)
+    slowNetwork?.resume()
+    slowNetwork = nil
+    await beforeClose.value
+    expect(model.detail.network.value?.vmac?.supported == true, "late specs from a closed selection cannot replace the reopened service snapshot")
+
+    nextNetworkStatus = 401
+    nextNetworkBody = #"{"code":"INVALID_SESSION"}"#
+    holdNextNetwork = true
+    let staleSession = Task { await model.refreshNetwork(sameNameOtherAccount) }
+    while slowNetwork == nil { await Task.yield() }
+    model.connect(client, token: "fixture-session")
+    nextNetworkStatus = 200
+    nextNetworkBody = fullNetworkBody
+    await model.loadAccounts()
+    await model.open(dedicated)
+    slowNetwork?.resume()
+    slowNetwork = nil
+    await staleSession.value
+    expect(expiry == nil && model.selected == dedicated && model.detail.network.value?.vmac?.supported == true && !model.isLoadingNetwork, "late unauthorized specs do not expire a new session")
+    expect(writes.isEmpty, "specs detail and refresh add no writes")
+    print("Dedicated network specifications fixtures passed")
     expect(model.detail.interfaces.value?.failedCount == 1, "partial NIC data")
     expect(model.detail.tasks.value?.tasks.first?.identifier == "9007199254740993", "exact task ID")
     expect(model.displayName(model.services.value!.first!) == "Lab example", "scoped aliases")
@@ -227,4 +338,5 @@ func testServiceFixtures() async throws {
     await model.loadBootModes(dedicated)
     expect(model.prepare(.bootMode(2)) == nil && model.prepare(.bootMode(1)) != nil, "changed bootId becomes current on reread")
     print("Dedicated-server and VPS management fixtures passed")
+    await testRescueWorkflow()
 }

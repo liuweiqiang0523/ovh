@@ -3,7 +3,7 @@ import SwiftUI
 @MainActor
 struct ServiceManagementScreen: View {
     @ObservedObject var model: ServiceManagementModel
-    @AppStorage("serviceManagementHideNetwork") private var hidden = false
+    @EnvironmentObject private var privacy: NetworkPrivacy
     @State private var search = ""
 
     var body: some View {
@@ -36,14 +36,11 @@ struct ServiceManagementScreen: View {
                     }
                     .pickerStyle(.segmented)
                     .disabled(model.accounts.error != nil || model.isWriting)
-                    Toggle("隐藏服务名称与网络信息", isOn: $hidden)
                 }
                 SnapshotSection(title: model.kind.title, data: model.services, loading: model.isLoadingList) { rows in
                     if model.aliases.error != nil { Notice(text: "未能刷新面板别名。") }
                     let matching = rows.enumerated().filter { _, row in
-                        search.isEmpty || [row.zone, row.datacenter, row.model, row.commercialRange,
-                                           hidden ? nil : row.serviceName, hidden ? nil : model.displayName(row), hidden ? nil : row.ip]
-                            .compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(search) }
+                        privacy.matchesService(row, title: model.displayName(row), query: search)
                     }
                     if rows.isEmpty { Text("此账户下没有该类型的服务。") }
                     else if matching.isEmpty { Text("没有匹配的服务。") }
@@ -51,7 +48,7 @@ struct ServiceManagementScreen: View {
                         if let target = model.target(for: row.id) {
                             NavigationLink(value: target) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(hidden ? "\(model.kind.title) \(index + 1)" : model.displayName(row)).font(.headline)
+                                    Text(privacy.serviceTitle(model.displayName(row), kind: model.kind, index: index)).font(.headline)
                                     let subtitle = [row.commercialRange ?? row.model, row.datacenter ?? row.zone, row.state]
                                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                                     if !subtitle.isEmpty { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
@@ -80,10 +77,20 @@ struct ServiceManagementScreen: View {
 
 @MainActor
 struct ServiceManagementDetail: View {
-    private enum Page: String, CaseIterable { case overview = "概览", network = "网络", operations = "操作", snapshots = "快照" }
+    private enum Page: String, CaseIterable {
+        case overview = "概览", network = "网络", operations = "操作", snapshots = "快照", interventions = "维护记录"
+
+        func isAvailable(for kind: ServiceKind) -> Bool {
+            switch self {
+            case .snapshots: return kind == .vps
+            case .interventions: return kind == .dedicated
+            default: return true
+            }
+        }
+    }
     @ObservedObject var model: ServiceManagementModel
     let target: ServiceTarget
-    @AppStorage("serviceManagementHideNetwork") private var hidden = false
+    @EnvironmentObject private var privacy: NetworkPrivacy
     @Environment(\.scenePhase) private var scenePhase
     @State private var page: Page = .overview
     @State private var approval: ServiceManagementModel.Approval?
@@ -92,14 +99,36 @@ struct ServiceManagementDetail: View {
     @State private var aliasApproval: ServiceManagementModel.Approval?
     @State private var snapshotApproval: ServiceManagementModel.SnapshotApproval?
     @State private var snapshotDescription = ""
+    @State private var revealedReviewID: UUID?
+
+    @State private var rescueApproval: ServiceManagementModel.RescueApproval?
+    @State private var rescueBootID: Int64?
+    @State private var rescueExitDiskID: Int64?
+    @State private var rescueEmail = ""
 
     private var showingSnapshots: Bool { page == .snapshots && model.selected == target }
+    private var showingInterventions: Bool {
+        page == .interventions && target.kind == .dedicated && model.selected == target
+    }
+
+    private var refreshTitle: String {
+        if showingInterventions { return "刷新维护记录" }
+        return showingSnapshots ? "刷新快照" : "刷新服务详情"
+    }
+
+    private var refreshDisabled: Bool {
+        if showingInterventions {
+            if case .loading = model.interventionHistory { return true }
+            return false
+        }
+        return model.isWriting || model.isLoadingRescue || (showingSnapshots ? model.isLoadingSnapshot : model.isLoadingManagement || model.isLoadingList)
+    }
 
     var body: some View {
         List {
             if let row = model.summary(target) {
                 Section {
-                    fact("服务", hidden ? "已隐藏" : row.id)
+                    fact("服务", row.id, sensitive: true)
                     fact("账户", model.accounts.value?.first { $0.id == target.accountID }?.label)
                     if row.error != nil { Notice(text: "列表未能读取该服务的完整信息。") }
                     if model.services.error != nil { Notice(text: "服务列表未刷新，显示上次结果。") }
@@ -107,7 +136,7 @@ struct ServiceManagementDetail: View {
                 management(row)
                 Section {
                     Picker("详情", selection: $page) {
-                        ForEach(Page.allCases.filter { $0 != .snapshots || target.kind == .vps }, id: \.self) { Text($0.rawValue).tag($0) }
+                        ForEach(Page.allCases.filter { $0.isAvailable(for: target.kind) }, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -116,24 +145,45 @@ struct ServiceManagementDetail: View {
                 case .network: network(row)
                 case .operations: operations(row)
                 case .snapshots: if showingSnapshots { snapshots }
+                case .interventions: if showingInterventions { interventions }
                 }
             } else { Notice(text: "此服务不在当前账户的列表中。") }
         }
-        .navigationTitle(hidden ? target.kind.title : model.summary(target).map(model.displayName) ?? target.kind.title)
+        .navigationTitle(privacy.serviceTitle(model.summary(target).map(model.displayName) ?? target.kind.title, kind: target.kind))
         .task(id: target) { await model.open(target) }
         .task(id: showingSnapshots) {
             if showingSnapshots { await refreshSnapshots() }
         }
+        .task(id: showingInterventions) {
+            if showingInterventions { await model.loadInterventions(target) }
+        }
         .onDisappear { dismissApproval(); model.close(target) }
-        .onChange(of: page) { if $0 != .snapshots { model.invalidateSnapshotReview() } }
+        .onChange(of: privacy.hidden) { _ in
+            dismissApproval()
+            editingAlias = false
+            aliasDraft = ""
+        }
+        .onChange(of: page) { newPage in
+            if newPage != .snapshots {
+                if revealedReviewID == snapshotApproval?.id { revealedReviewID = nil }
+                model.invalidateSnapshotReview()
+                snapshotApproval = nil
+            }
+            if newPage != .operations {
+                if revealedReviewID == rescueApproval?.id { revealedReviewID = nil }
+                model.invalidateRescueReview()
+                rescueApproval = nil
+            }
+            if newPage != .interventions { model.clearInterventions(for: target) }
+        }
         .onChange(of: scenePhase) { phase in if phase != .active { dismissApproval() } }
         .refreshable { await refreshPage() }
         .toolbar {
             ToolbarItem {
                 Button { Task { await refreshPage() } } label: {
-                    Label(showingSnapshots ? "刷新快照" : "刷新服务详情", systemImage: "arrow.clockwise")
+                    Label(refreshTitle, systemImage: "arrow.clockwise")
                 }
-                .disabled(model.isWriting || (showingSnapshots ? model.isLoadingSnapshot : model.isLoadingManagement || model.isLoadingList))
+                .disabled(refreshDisabled)
             }
         }
         .sheet(isPresented: $editingAlias, onDismiss: cancelAliasApproval) {
@@ -169,6 +219,10 @@ struct ServiceManagementDetail: View {
             }
             .interactiveDismissDisabled()
         }
+        .sheet(item: $rescueApproval) { reviewed in
+            rescueReview(reviewed)
+                .interactiveDismissDisabled()
+        }
         .sheet(item: $snapshotApproval) { reviewed in
             snapshotReview(reviewed)
                 .interactiveDismissDisabled()
@@ -176,8 +230,43 @@ struct ServiceManagementDetail: View {
     }
 
     private func refreshPage() async {
-        if showingSnapshots { await refreshSnapshots() }
+        if showingInterventions { await model.loadInterventions(target) }
+        else if showingSnapshots { await refreshSnapshots() }
         else { await model.refresh(target) }
+    }
+
+    private var interventions: some View {
+        Section {
+            switch model.interventionHistory {
+            case .idle, .loading:
+                ProgressView("正在读取维护记录…")
+            case .failed(let error):
+                Notice(text: "无法读取维护记录。\(error.message)")
+                Button("重试") { Task { await model.loadInterventions(target) } }
+            case .loaded(let history):
+                if let failed = history.failed {
+                    Notice(text: "部分维护记录未能读取，列表可能不完整。")
+                    Text("未能读取 \(failed) 条记录。").font(.footnote)
+                } else if history.interventions.isEmpty {
+                    Text("暂无维护记录。")
+                }
+                ForEach(Array(history.interventions.prefix(20).enumerated()), id: \.offset) { _, record in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(privacy.identifier(record.displayID.map { "#\($0)" }) ?? "维护记录").font(.headline)
+                        // The panel forwards vendor detail objects; none of these strings is sanitized.
+                        if let type = record.type, !type.isEmpty { fact("类型", type, sensitive: true) }
+                        if let status = record.status, !status.isEmpty { fact("状态", status, sensitive: true) }
+                        if let description = record.description, !description.isEmpty {
+                            Text(privacy.hidden ? "已隐藏描述" : description)
+                        }
+                        if let date = record.expectedEndDate, !date.isEmpty { fact("预计结束时间", date, sensitive: true) }
+                    }
+                }
+                if history.interventions.count > 20 {
+                    Text("仅显示返回的前 20 条记录。").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } header: { Text("维护记录 · 只读") }
     }
 
     private func refreshSnapshots() async {
@@ -250,7 +339,7 @@ struct ServiceManagementDetail: View {
             Form {
                 Section("操作对象") {
                     fact("账户", "\(reviewed.accountLabel) · \(reviewed.target.accountID)")
-                    fact("VPS", reviewed.target.name)
+                    reviewTarget("VPS", name: reviewed.target.name, id: reviewed.id)
                     if let current = reviewed.snapshot {
                         fact("快照 ID", current.id)
                         fact("创建时间", current.creationDate)
@@ -263,12 +352,13 @@ struct ServiceManagementDetail: View {
                 Section("操作影响") {
                     Text(reviewed.action.effect)
                     Button("确认：\(reviewed.action.title)") {
-                        guard scenePhase == .active, model.canConfirmSnapshot(reviewed) else { return }
+                        guard scenePhase == .active, canShowReviewTarget(reviewed.id), model.canConfirmSnapshot(reviewed) else { return }
+                        revealedReviewID = nil
                         snapshotApproval = nil
                         Task { await model.confirmSnapshot(reviewed) }
                     }
                     .panelPrimaryAction()
-                    .disabled(scenePhase != .active || !model.canConfirmSnapshot(reviewed))
+                    .disabled(scenePhase != .active || !canShowReviewTarget(reviewed.id) || !model.canConfirmSnapshot(reviewed))
                 }
             }
             .navigationTitle(reviewed.action.title)
@@ -284,6 +374,9 @@ struct ServiceManagementDetail: View {
     }
 
     private func dismissApproval() {
+        revealedReviewID = nil
+        model.invalidateRescueReview()
+        rescueApproval = nil
         model.invalidateSnapshotReview()
         snapshotApproval = nil
         if let approval { model.cancel(approval) }
@@ -300,14 +393,14 @@ struct ServiceManagementDetail: View {
         Section("操作对象") {
             fact("账户", reviewed.accountLabel)
             fact("服务类型", reviewed.target.kind.title)
-            fact("服务", reviewed.target.name)
+            reviewTarget("服务", name: reviewed.target.name, id: reviewed.id)
             if let label = reviewed.bootModeLabel { fact("下次启动项", label) }
         }
         Section {
             Text(reviewed.action.effect)
             if !model.canConfirm(reviewed) { actionHint("此确认已失效，请关闭后重新查看操作。") }
             Button("确认：\(reviewed.action.title)") {
-                guard scenePhase == .active, model.canConfirm(reviewed) else { return }
+                guard scenePhase == .active, canShowReviewTarget(reviewed.id), model.canConfirm(reviewed) else { return }
                 if fromAlias {
                     aliasApproval = nil
                     editingAlias = false
@@ -315,7 +408,20 @@ struct ServiceManagementDetail: View {
                 Task { await model.confirm(reviewed) }
             }
             .panelPrimaryAction()
-            .disabled(scenePhase != .active || !model.canConfirm(reviewed))
+            .disabled(scenePhase != .active || !canShowReviewTarget(reviewed.id) || !model.canConfirm(reviewed))
+        }
+    }
+
+    private func canShowReviewTarget(_ id: UUID) -> Bool {
+        !privacy.hidden || revealedReviewID == id
+    }
+
+    @ViewBuilder private func reviewTarget(_ label: String, name: String, id: UUID) -> some View {
+        fact(label, name, sensitive: !canShowReviewTarget(id))
+        if !canShowReviewTarget(id) {
+            Button("显示此次操作的目标") { revealedReviewID = id }
+            Text("请核对确切的服务标识后再确认。仅在此次确认中显示。")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -324,7 +430,7 @@ struct ServiceManagementDetail: View {
             fact("机型", row.commercialRange ?? row.model)
             fact("机房 / 区域", row.datacenter ?? row.zone)
             if target.kind == .dedicated {
-                fact("机柜", row.rack)
+                fact("机柜", row.rack, sensitive: true)
                 fact("操作系统", row.os)
             } else {
                 fact("集群", row.cluster, sensitive: true)
@@ -372,7 +478,7 @@ struct ServiceManagementDetail: View {
         SnapshotSection(title: "IP 地址", data: model.detail.ips, loading: model.isLoadingDetail) { addresses in
             if addresses.isEmpty { Text("没有返回 IP 地址。") }
             ForEach(Array(addresses.enumerated()), id: \.offset) { _, ip in
-                DisclosureGroup(hidden ? "地址已隐藏" : (ip.address ?? "—")) {
+                DisclosureGroup(privacy.identifier(ip.address) ?? "—") {
                     fact("类型", ip.type)
                     if target.kind == .vps {
                         fact("版本", ip.version)
@@ -397,23 +503,78 @@ struct ServiceManagementDetail: View {
                     if nic._detailError == nil { fact("虚拟接口", nic.virtualNetworkInterface, sensitive: true) }
                 }
             }
-            SnapshotSection(title: "网络规格", data: model.detail.network, loading: model.isLoadingDetail) { data in
-                fact("端口速率", data.connection?.text)
-                fact("带宽类型", data.bandwidth?.type)
-                fact("出站带宽", data.bandwidth?.OvhToInternet?.text)
-                fact("入站带宽", data.bandwidth?.InternetToOvh?.text)
-                fact("OVH 内部带宽", data.bandwidth?.OvhToOvh?.text)
-                if let route = data.routing?.ipv4 { routing("IPv4", route) }
-                if let route = data.routing?.ipv6 { routing("IPv6", route) }
+            if model.selected == target {
+                networkSpecifications
             }
         }
     }
 
-    @ViewBuilder private func routing(_ family: String, _ route: ServiceNetwork.Route) -> some View {
+    private var networkSpecifications: some View {
+        Section {
+            if model.isLoadingNetwork || (model.isLoadingDetail && model.detail.network.value == nil && model.detail.network.error == nil) {
+                ProgressView("正在读取网络规格…")
+            }
+            if let error = model.detail.network.error {
+                let prefix = model.detail.network.value == nil ? "无法读取网络规格。" : "刷新失败，显示上次读取的网络规格。"
+                Notice(text: prefix + error.message)
+            }
+            if let data = model.detail.network.value {
+                if data.hasValues { networkFacts(data) }
+                else { Text("OVH 未返回可显示的网络规格。") }
+            }
+            Button {
+                Task { await model.refreshNetwork(target) }
+            } label: {
+                Label("刷新网络规格", systemImage: "arrow.clockwise")
+            }
+            .disabled(model.isLoadingNetwork || model.isWriting)
+        } header: {
+            Text("网络规格 · 只读")
+        } footer: {
+            if let updatedAt = model.detail.network.updatedAt {
+                Text("读取时间：\(updatedAt.formatted(.dateTime.month().day().hour().minute().second()))。— 表示未提供或无法读取，不代表无限制或不支持。")
+            }
+        }
+    }
+
+    @ViewBuilder private func networkFacts(_ data: ServiceNetwork) -> some View {
+        fact("端口速率", data.connection?.text, sensitive: data.connection?.unitIsPrivate == true)
+        fact("带宽类型", data.bandwidth?.type, sensitive: true)
+        fact("出站带宽", data.bandwidth?.OvhToInternet?.text, sensitive: data.bandwidth?.OvhToInternet?.unitIsPrivate == true)
+        fact("入站带宽", data.bandwidth?.InternetToOvh?.text, sensitive: data.bandwidth?.InternetToOvh?.unitIsPrivate == true)
+        fact("OVH 内部带宽", data.bandwidth?.OvhToOvh?.text, sensitive: data.bandwidth?.OvhToOvh?.unitIsPrivate == true)
+        routing("IPv4", data.routing?.ipv4)
+        routing("IPv6", data.routing?.ipv6)
+        fact("交换机", data.switching?.name, sensitive: true)
+        DisclosureGroup("流量") {
+            fact("入站配额", data.traffic?.inputQuotaSize?.text, sensitive: data.traffic?.inputQuotaSize?.unitIsPrivate == true)
+            fact("出站配额", data.traffic?.outputQuotaSize?.text, sensitive: data.traffic?.outputQuotaSize?.unitIsPrivate == true)
+            fact("限速状态", data.traffic?.isThrottled.map { $0 ? "已限速" : "未限速" })
+            fact("配额重置时间", data.traffic?.resetQuotaDate, sensitive: true)
+        }
+        DisclosureGroup("OLA") {
+            fact("状态", data.ola?.available.map { $0 ? "可用" : "不可用" })
+            if let modes = data.ola?.supportedModes, modes.isEmpty {
+                fact("支持的模式", "无")
+            } else {
+                fact("支持的模式", data.ola?.supportedModes?.joined(separator: "、"), sensitive: true)
+            }
+        }
+        DisclosureGroup("vMAC") {
+            fact("支持状态", data.vmac?.supported.map { $0 ? "支持" : "不支持" })
+            fact("配额", data.vmac?.quota.map { String($0) })
+        }
+        DisclosureGroup("vRack") {
+            fact("类型", data.vrack?.type, sensitive: true)
+            fact("带宽", data.vrack?.bandwidth?.text, sensitive: data.vrack?.bandwidth?.unitIsPrivate == true)
+        }
+    }
+
+    @ViewBuilder private func routing(_ family: String, _ route: ServiceNetwork.Route?) -> some View {
         DisclosureGroup("\(family) 路由") {
-            fact("IP", route.ip, sensitive: true)
-            fact("网关", route.gateway, sensitive: true)
-            fact("网段", route.network, sensitive: true)
+            fact("IP", route?.ip, sensitive: true)
+            fact("网关", route?.gateway, sensitive: true)
+            fact("网段", route?.network, sensitive: true)
         }
     }
 
@@ -450,7 +611,7 @@ struct ServiceManagementDetail: View {
                     actionHint("无法读取 OVH 监控状态，请刷新后再试。")
                 }
             }
-            if !hidden {
+            if !privacy.hidden {
                 Button("编辑面板别名…") {
                     aliasDraft = model.aliases.value?[target.name] ?? ""
                     editingAlias = true
@@ -463,6 +624,7 @@ struct ServiceManagementDetail: View {
 
     @ViewBuilder private func operations(_ row: ManagedService) -> some View {
         if target.kind == .dedicated {
+            rescueSection
             SnapshotSection(title: "电源与启动状态", data: model.detail.boot, loading: model.isLoadingManagement) { boot in
                 fact("电源状态", boot.powerState)
                 fact("配置的启动模式", boot.bootType)
@@ -501,6 +663,135 @@ struct ServiceManagementDetail: View {
         }
     }
 
+    private var rescueSection: some View {
+        Section("救援模式") {
+            Button("读取或刷新救援状态") {
+                rescueExitDiskID = nil
+                Task { await model.loadRescue(target) }
+            }
+                .disabled(model.selected != target || model.isWriting || model.isLoadingRescue ||
+                          model.isLoadingManagement || model.isLoadingList)
+            if model.isLoadingRescue { ProgressView("正在核对启动配置和任务…") }
+            if let message = model.rescuePreflightMessage { Notice(text: message) }
+            if let receipt = model.rescueReceipt(for: target) { rescueReceipt(receipt) }
+            if let error = model.rescue.error {
+                Notice(text: "无法核对救援状态。\(error.message)")
+            } else if let status = model.rescue.value {
+                fact("下次启动", "\(status.rescueConfigured ? "救援" : "非救援") · #\(status.currentBoot)")
+                Text("这是下次启动配置，不代表当前正在运行的系统。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if !status.boots.isEmpty {
+                    Picker("救援启动项", selection: $rescueBootID) {
+                        Text("请选择").tag(nil as Int64?)
+                        ForEach(status.boots) { option in Text(option.title).tag(Optional(option.id)) }
+                    }
+                    TextField("接收救援密码的邮箱", text: $rescueEmail)
+                        .textContentType(.emailAddress)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if let id = rescueBootID {
+                        let email = rescueEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+                        rescueButton(.enter(bootID: id, email: email))
+                        if !ServiceRescueAction.validEmail(email) { actionHint("请输入可接收救援密码的完整邮箱。") }
+                    }
+                } else { Text("未返回救援启动项。") }
+                if status.rescueConfigured {
+                    if let error = model.rescueExitCatalog.error {
+                        actionHint("无法核对硬盘启动项，不能退出救援。\(error.message)")
+                    } else if let catalog = model.rescueExitCatalog.value, !catalog.disks.isEmpty {
+                        Picker("退出救援的硬盘启动项", selection: $rescueExitDiskID) {
+                            Text("请选择").tag(nil as Int64?)
+                            ForEach(catalog.disks) { disk in Text(disk.title).tag(Optional(disk.id)) }
+                        }
+                        if let id = rescueExitDiskID { rescueButton(.exit(bootID: id)) }
+                    } else {
+                        actionHint("未读到可核对的硬盘启动项，请刷新。")
+                    }
+                }
+                if let reason = model.rescueBlocker(for: target) { actionHint(reason) }
+            }
+        }
+    }
+
+    @ViewBuilder private func rescueReceipt(_ receipt: ServiceManagementModel.RescueReceipt) -> some View {
+        if let state = receipt.terminalState {
+            if state == "done" {
+                Text("已核对重启任务成功及下次启动配置。未验证当前运行的系统。")
+            } else {
+                Notice(text: "重启任务未成功（\(state)）。启动项仍可能已改变，请核对。")
+            }
+        } else if let error = receipt.error {
+            switch error {
+            case .rescueExitUnavailable, .rescueExitBootWriteFailed, .rescueExitRebootFailed,
+                 .rescueExitUntrackable, .rescueExitAlreadyRequested:
+                Notice(text: error.message)
+            default:
+                Notice(text: "未能确认救援结果，启动项仍可能已改变。\(writeAdvice(error))")
+            }
+        } else if receipt.responded {
+            if receipt.taskID != nil {
+                Text("\(receipt.actionTitle)：已收到重启任务编号，尚未核实任务结果。")
+            } else {
+                Notice(text: "未收到可追踪的重启任务，重启结果未知。")
+            }
+        } else { Text("已开始提交救援请求，尚未取得回执。") }
+        fact("回执目标启动项", "#\(receipt.destinationBoot)")
+        if let taskID = receipt.taskID { fact("OVH 任务", "#\(taskID)") }
+        if receipt.responded && receipt.terminalState == nil {
+            actionHint("请刷新核对，不要重复提交或手动重启。若仍无法核实，请联系管理员。")
+        }
+    }
+
+    private func rescueButton(_ action: ServiceRescueAction) -> some View {
+        Button("\(action.title)…") { rescueApproval = model.prepareRescue(action, for: target) }
+            .disabled(scenePhase != .active || model.rescueDestination(action, for: target) == nil)
+    }
+
+    private func rescueReview(_ reviewed: ServiceManagementModel.RescueApproval) -> some View {
+        NavigationStack {
+            Form {
+                Section("操作对象") {
+                    fact("账户", "\(reviewed.accountLabel) · \(reviewed.target.accountID)")
+                    reviewTarget("独立服务器", name: reviewed.target.name, id: reviewed.id)
+                    if let exit = reviewed.exitReview {
+                        fact("当前配置的救援启动项", exit.current.title)
+                        fact("选择的硬盘启动项", exit.disk.title)
+                    } else {
+                        fact("核对的当前启动项", "#\(reviewed.status.currentBoot)")
+                        fact("目标启动项", "#\(reviewed.destinationBoot)")
+                    }
+                    if case .enter(_, let email) = reviewed.action { fact("密码收件人", email) }
+                }
+                Section("操作影响") {
+                    Text("面板将修改下次启动项并立即请求重启，服务会中断。即使请求报错，启动项也可能已经修改。请勿同时从其他客户端更改启动配置。")
+                    if reviewed.exitReview != nil {
+                        Text("仅使用救援退出 v2，不会改用旧接口。核对、写入和重启不是同一个原子操作。")
+                        .font(.footnote)
+                    }
+                    if !model.canConfirmRescue(reviewed) { actionHint("此确认已失效，请关闭后重新核对。") }
+                    Button("确认：\(reviewed.action.title)", role: .destructive) {
+                        guard scenePhase == .active, canShowReviewTarget(reviewed.id), model.canConfirmRescue(reviewed) else { return }
+                        revealedReviewID = nil
+                        rescueApproval = nil
+                        Task { await model.confirmRescue(reviewed) }
+                    }
+                    .disabled(scenePhase != .active || !canShowReviewTarget(reviewed.id) || !model.canConfirmRescue(reviewed))
+                }
+            }
+            .navigationTitle(reviewed.action.title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        revealedReviewID = nil
+                        model.cancelRescue(reviewed)
+                        rescueApproval = nil
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func actionButton(_ action: ServiceAction, title: String? = nil) -> some View {
         Button(title ?? "\(action.title)…") {
             guard model.selected == target, scenePhase == .active else { return }
@@ -526,7 +817,8 @@ struct ServiceManagementDetail: View {
 
     private func fact(_ label: String, _ value: String?, sensitive: Bool = false) -> some View {
         let presented = value.flatMap { $0.isEmpty || $0 == "N/A" ? nil : $0 } ?? "—"
-        return LabeledContent(label, value: sensitive && hidden && presented != "—" ? "已隐藏" : presented)
+        let shown = sensitive ? privacy.identifier(presented == "—" ? nil : presented) ?? "—" : presented
+        return LabeledContent(label, value: shown)
     }
 
     private func positive(_ number: Int?, _ unit: String?) -> String? {

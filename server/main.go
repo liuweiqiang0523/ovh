@@ -395,6 +395,7 @@ func main() {
 			sc.GET("/:service_name/boot-state", handlers.GetBootState(state))
 			sc.POST("/:service_name/rescue", handlers.EnterRescue(state))
 			sc.POST("/:service_name/rescue/exit", handlers.ExitRescue(state))
+			sc.POST("/:service_name/rescue/exit/v2", handlers.ExitRescueV2(state))
 			sc.GET("/:service_name/boot", handlers.GetBootConfig(state))
 			sc.PUT("/:service_name/boot/:boot_id", handlers.SetBootConfig(state))
 			sc.GET("/:service_name/monitoring", handlers.GetMonitoringStatus(state))

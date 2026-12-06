@@ -34,7 +34,10 @@ struct PanelLog: Decodable, Identifiable {
             }
         }
         return text
-            .replacingOccurrences(of: #"ip[-.]\d{1,3}(?:[-.]\d{1,3}){3}"#, with: "ip-***-***-***-***", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"(?<![\w.-])(?:[\w-]+\.)*ip-\d{1,3}(?:-\d{1,3}){2,3}(?:\.[a-z][a-z0-9-]*)*|ip[-.]\d{1,3}(?:[-.]\d{1,3}){3}|\bvps-[a-z0-9-]+\.vps\.ovh\.net\b"#,
+                                  with: "[host hidden]", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"(?<![0-9a-f])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f])|(?<![0-9a-f])(?:[0-9a-f]{2}-){5}[0-9a-f]{2}(?![0-9a-f])"#,
+                                  with: "[MAC hidden]", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: #"(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)"#, with: "***.***.***.***", options: .regularExpression)
     }
 }

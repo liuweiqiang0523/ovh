@@ -19,6 +19,7 @@ struct OVHPanelApp: App {
 private struct PanelView: View {
     private enum Tab: Hashable { case home, services, stock, queue, monitoring }
     @AppStorage("panelHTTPSAddress") private var storedAddress = ""
+    @StateObject private var privacy = NetworkPrivacy()
     @StateObject private var model = DashboardModel()
     @State private var tab: Tab = .home
     @State private var editing = false
@@ -72,6 +73,7 @@ private struct PanelView: View {
             .id(model.sessionID)
             .tabItem { Label("监控", systemImage: "waveform.path") }.tag(Tab.monitoring)
         }
+        .environmentObject(privacy)
         .tint(Color(red: 0.28, green: 0.35, blue: 0.85))
         .task(id: address) {
             if let address { await model.connect(PanelAPI(address: address)) }
@@ -112,6 +114,11 @@ private struct PanelView: View {
                 }
             } header: { Text("连接") } footer: {
                 Text("地址仅保存在本机。浏览器不会收到原生令牌，并可能要求单独登录。")
+            }
+            Section {
+                Toggle("隐藏网络标识", isOn: $privacy.hidden)
+            } header: { Text("隐私") } footer: {
+                Text("在日志和服务器管理中隐藏 IP、MAC 和主机标识等信息。仅影响本机显示，不会修改服务或日志，也不会清理任意敏感文字。")
             }
             if model.signedIn {
                 Section {
