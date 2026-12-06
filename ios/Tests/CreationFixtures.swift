@@ -27,7 +27,8 @@ func testCreationFixtures() async {
             paused.toggle()
             body = paused ? #"{"status":"success","paused":true,"pausedTasks":1}"#
                 : #"{"status":"success","paused":false,"pausedTasks":0,"heldTaskIds":["held-1"]}"#
-        case ("GET", "/api/servers"): body = #"{"servers":[]}"#
+        case ("GET", "/api/servers"):
+            body = #"{"servers":[{"planCode":"stock-fixture","name":"Fixture Stock","datacenters":[{"datacenter":"TOR","availability":"unavailable"},{"datacenter":"gra,rbx","availability":"1H"}]}]}"#
         case ("GET", "/api/accounts"): body = #"{"accounts":[{"id":"one","name":"First","zone":"FR"},{"id":"two","name":"Second","zone":"FR"}]}"#
         case ("GET", "/api/purchase-history"):
             body = #"[{"id":"h1","planCode":"fixture-plan","datacenter":"gra","status":"uncertain","purchaseTime":"2026-01-01","accountId":"one","orderId":"42","orderStatus":"notPaid"}]"#
@@ -77,6 +78,19 @@ func testCreationFixtures() async {
     let payload = draft.payload!
     expect(!payload.autoPay, "auto-pay defaults off")
     await model.refresh(.creation)
+    let stock = model.catalog.value!.servers[0]
+    let planOnly = QueueDraft(stockPlan: stock)
+    expect(planOnly.planCode == "stock-fixture" && planOnly.datacenters.isEmpty, "a plan-only entry does not guess a site")
+    var seeded = QueueDraft(stockPlan: stock, site: stock.datacenters[0])
+    expect(seeded.planCode == "stock-fixture" && seeded.datacenters == "ca-east-tor-a", "an explicitly tapped site prefills one canonical target even if out of stock")
+    expect(seeded.accountIDs.isEmpty && !seeded.autoPay && seeded.options.isEmpty && seeded.payload == nil, "stock context does not infer a purchasing account, options, or payment consent")
+    expect(QueueDraft(stockPlan: stock, site: stock.datacenters[1]).datacenters.isEmpty, "malformed site data cannot seed multiple targets")
+    seeded.accountIDs = ["two"]
+    let stockReview = model.prepareCreation(seeded.payload!)!
+    expect(stockReview.payload.planCode == "stock-fixture" && stockReview.payload.datacenters == ["ca-east-tor-a"] && stockReview.payload.account_ids == ["two"], "stock entry reaches the existing review with only the selected target and account")
+    model.cancelCreation(stockReview)
+    await model.confirmCreation(stockReview)
+    expect(writes.isEmpty, "stock prefill, review and cancellation never submit")
     draft.datacenters = "GRA, gra"
     expect(draft.payload == nil, "duplicate datacenters rejected")
     draft.datacenters = "tor, ca-east-tor-a"

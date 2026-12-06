@@ -139,17 +139,29 @@ private struct PurchaseHistoryScreen: View {
 }
 
 @MainActor
-private struct QueueCreateScreen: View {
+struct QueueCreateScreen: View {
     @ObservedObject var model: DashboardModel
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = QueueDraft()
+    @State private var draft: QueueDraft
     @State private var approval: DashboardModel.CreationApproval?
     @State private var sent = false
+    private let fromStock: Bool
+
+    init(model: DashboardModel, stockPlan: Plan? = nil, site: Plan.Site? = nil) {
+        self.model = model
+        fromStock = stockPlan != nil
+        _draft = State(initialValue: stockPlan.map { QueueDraft(stockPlan: $0, site: site) } ?? QueueDraft())
+    }
 
     var body: some View {
         Form {
             QueueFeedback(model: model)
             if !sent {
+                if fromStock {
+                    Section {
+                        Notice(text: "机型和所选机房来自库存目录，仅用于填表。请核对下单账户、区域和配置；库存显示不保证所选账户可订。")
+                    }
+                }
                 SnapshotSection(title: "下单账户（必选）", data: model.accounts, loading: model.isRefreshing) { accounts in
                     if accounts.isEmpty { Text("面板没有配置 OVH 下单账户。") }
                     ForEach(accounts) { account in
@@ -183,7 +195,7 @@ private struct QueueCreateScreen: View {
                     Text("需选账户并填写机型和机房；不允许重复机房或选配。每次最多创建 60 条队列任务。")
                 }
             } else {
-                Button("返回队列") { dismiss() }.disabled(model.isChangingQueue)
+                Button("完成") { dismiss() }.disabled(model.isChangingQueue)
             }
         }
         .navigationTitle("创建抢购任务")

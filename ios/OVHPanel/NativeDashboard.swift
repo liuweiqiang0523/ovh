@@ -62,6 +62,11 @@ struct HomeScreen: View {
                     if model.isConnecting { ProgressView("正在登录…") }
                 }
             case .ready:
+                Section("快捷操作") {
+                    NavigationLink { QueueCreateScreen(model: model) } label: {
+                        Label("创建抢购任务", systemImage: "plus.circle")
+                    }
+                }
                 Section {
                     shortcut("库存", icon: "shippingbox", value: summary(model.catalog) { "\($0.servers.count) 种机型" }, action: stock)
                     shortcut("队列", icon: "list.bullet.rectangle", value: summary(model.queue) { "\($0.count) 项任务" }, action: queue)
@@ -145,6 +150,15 @@ struct StockDetail: View {
 
     var body: some View {
         List {
+            if model.access == .ready, let plan = model.catalog.value?.servers.first(where: { $0.id == planCode }) {
+                Section {
+                    NavigationLink { QueueCreateScreen(model: model, stockPlan: plan) } label: {
+                        Label("创建此机型的抢购任务", systemImage: "plus.circle")
+                    }
+                } footer: {
+                    Text("可从下方点选机房直接带入草稿；不会立即下单。")
+                }
+            }
             SnapshotSection(title: "规格", data: model.catalog, loading: model.isRefreshing) { catalog in
                 if catalog.cacheInfo?.usingExpiredCache == true { Notice(text: "面板返回的是过期库存缓存。") }
                 if let plan = catalog.servers.first(where: { $0.id == planCode }) {
@@ -161,13 +175,13 @@ struct StockDetail: View {
                     if plan.datacenters.isEmpty { Text("暂无机房库存数据").foregroundStyle(.secondary) }
                     ForEach(Array(plan.datacenters.enumerated()), id: \.offset) { entry in
                         let site = entry.element
-                        LabeledContent {
-                            Text(site.availabilityLabel).foregroundStyle(site.isAvailable && plan.stockStale != true && model.catalog.error == nil && model.catalog.value?.cacheInfo?.usingExpiredCache != true ? Color.green : Color.secondary)
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(site.dcName ?? site.datacenter)
-                                if site.dcName != nil { Text(site.datacenter).font(.caption).foregroundStyle(.secondary) }
+                        if model.access == .ready, !QueueDraft(stockPlan: plan, site: site).datacenters.isEmpty {
+                            NavigationLink { QueueCreateScreen(model: model, stockPlan: plan, site: site) } label: {
+                                siteRow(site, plan: plan)
                             }
+                            .accessibilityHint("打开已填入此机房的抢购草稿")
+                        } else {
+                            siteRow(site, plan: plan)
                         }
                     }
                 }
@@ -175,6 +189,18 @@ struct StockDetail: View {
         }
         .navigationTitle("机型详情")
         .panelRefresh(model, .stock)
+    }
+
+    private func siteRow(_ site: Plan.Site, plan: Plan) -> some View {
+        let fresh = plan.stockStale != true && model.catalog.error == nil && model.catalog.value?.cacheInfo?.usingExpiredCache != true
+        return LabeledContent {
+            Text(site.availabilityLabel).foregroundStyle(site.isAvailable && fresh ? Color.green : Color.secondary)
+        } label: {
+            VStack(alignment: .leading) {
+                Text(site.dcName ?? site.datacenter)
+                if site.dcName != nil { Text(site.datacenter).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
     }
 }
 

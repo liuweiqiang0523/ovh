@@ -161,13 +161,29 @@ struct QueueDraft {
     var duration = "P1M"
     var coupon = ""
 
+    init() {}
+
+    init(stockPlan: Plan, site: Plan.Site? = nil) {
+        planCode = stockPlan.planCode
+        // This is a draft seed, not a claim that the site is orderable for the chosen account.
+        if let site {
+            let code = Self.canonicalDatacenter(trim(site.datacenter))
+            if QueueAction.allowsID(code) { datacenters = code }
+        }
+    }
+
+    private static func canonicalDatacenter(_ site: String) -> String {
+        let aliases = ["mum": "ynm", "tor": "ca-east-tor-a", "par-a": "eu-west-par-a", "par-b": "eu-west-par-b", "par-c": "eu-west-par-c"]
+        let code = site.lowercased()
+        return aliases[code] ?? code
+    }
+
     private func trim(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
     private func list(_ value: String) -> [String] { value.components(separatedBy: ",").map(trim) }
     var payload: Payload? {
         let accounts = accountIDs.sorted()
         let plan = trim(planCode)
-        let aliases = ["mum": "ynm", "tor": "ca-east-tor-a", "par-a": "eu-west-par-a", "par-b": "eu-west-par-b", "par-c": "eu-west-par-c"]
-        let sites = list(datacenters).map { site in aliases[site.lowercased()] ?? site.lowercased() }
+        let sites = list(datacenters).map(Self.canonicalDatacenter)
         let picked = trim(options).isEmpty ? [] : list(options)
         let interval = Int(trim(retryInterval))
         let term = trim(duration).uppercased()
