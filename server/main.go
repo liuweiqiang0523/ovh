@@ -598,6 +598,7 @@ func main() {
 		api.POST("/ovh/support/tickets", handlers.CreateSupportTicket(state))
 		api.GET("/ovh/support/tickets/:ticket_id", handlers.GetSupportTicket(state))
 		api.POST("/ovh/support/tickets/:ticket_id", handlers.UpdateSupportTicket(state))
+		handlers.RegisterSupportReplyV1(api.Group("/ovh/support"), state)
 		api.GET("/ovh/account/orders", handlers.GetAccountOrders(state))
 		api.GET("/ovh/account/orders/:order_id/payment", handlers.GetOrderPaymentOptions(state))
 		api.GET("/ovh/account/orders/:order_id/tracking", handlers.GetOrderTracking(state))

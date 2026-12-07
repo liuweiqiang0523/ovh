@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ovh-buy/server/internal/app"
 	"github.com/ovh-buy/server/internal/ovh"
+	"github.com/ovh-buy/server/internal/supportreadback"
 	"github.com/ovh-buy/server/internal/types"
 	ovhsdk "github.com/ovh/go-ovh/ovh"
 )
@@ -42,22 +44,38 @@ func supportClient(state *app.State, c *gin.Context) (types.OVHAccount, *ovhsdk.
 		c.JSON(400, gin.H{"success": false, "error": "OVH 账户不存在", "code": "SUPPORT_ACCOUNT_NOT_FOUND"})
 		return acc, nil, fmt.Errorf("OVH 账户不存在")
 	}
+	client, err := supportClientForAccount(state, c, acc)
+	return acc, client, err
+}
+
+func supportClientForAccount(state *app.State, c *gin.Context, acc types.OVHAccount) (*ovhsdk.Client, error) {
 	client, err := state.OVH.IsolatedClientForAccount(acc)
 	if err == nil {
 		client.Timeout = 15 * time.Second
 	} else {
 		c.JSON(400, gin.H{"success": false, "error": "OVH 账户无法使用,请检查账户凭据和区域设置", "code": "SUPPORT_ACCOUNT_UNAVAILABLE"})
 	}
-	return acc, client, err
+	return client, err
+}
+
+func supportUpstreamStatus(err error) int {
+	var apiErr *ovhsdk.APIError
+	if errors.As(err, &apiErr) {
+		return supportHTTPErrorStatus(apiErr.Code)
+	}
+	return http.StatusBadGateway
+}
+
+func supportHTTPErrorStatus(status int) int {
+	if status >= 400 && status < 500 {
+		return status
+	}
+	return http.StatusBadGateway
 }
 
 // supportErrorResponse 同时提供默认中文、翻译码和上游原文,列表部分失败也复用。
 func supportErrorResponse(err error, mutation bool) (int, gin.H) {
-	code := http.StatusBadGateway
-	var apiErr *ovhsdk.APIError
-	if errors.As(err, &apiErr) && apiErr.Code >= 400 && apiErr.Code < 500 {
-		code = apiErr.Code
-	}
+	code := supportUpstreamStatus(err)
 	message := ovh.Explain(err)
 	payload := gin.H{"success": false, "code": "SUPPORT_REQUEST_FAILED", "params": gin.H{"detail": err.Error()}}
 	if errors.Is(err, errSupportDetailID) {
@@ -229,29 +247,24 @@ func GetSupportTicket(state *app.State) gin.HandlerFunc {
 		if err != nil {
 			return
 		}
-		var ticket map[string]interface{}
-		messages := []map[string]interface{}{}
-		path := fmt.Sprintf("/support/tickets/%d", id)
-		if err = client.GetWithContext(c.Request.Context(), path, &ticket); err != nil {
-			supportFailure(c, err, false)
-			return
+		if detail, ok := supportDetail(c, acc, client, id); ok {
+			c.JSON(http.StatusOK, detail)
 		}
-		if idToString(ticket["ticketId"]) != strconv.FormatInt(id, 10) {
-			c.JSON(502, gin.H{"success": false, "error": "工单详情缺少或返回错误的内部 ID", "code": "SUPPORT_DETAIL_INVALID"})
-			return
-		}
-		if err = client.GetWithContext(c.Request.Context(), path+"/messages", &messages); err != nil {
-			supportFailure(c, err, false)
-			return
-		}
-		if ticket == nil {
-			ticket = map[string]interface{}{}
-		}
-		if messages == nil {
-			messages = []map[string]interface{}{}
-		}
-		c.JSON(200, gin.H{"accountId": acc.ID, "accountName": acc.Name, "ticket": ticket, "messages": messages})
 	}
+}
+
+func supportDetail(c *gin.Context, acc types.OVHAccount, client *ovhsdk.Client, id int64) (gin.H, bool) {
+	ctx := c.Request.Context()
+	var messages json.RawMessage
+	ticket, err := supportreadback.Ticket(ctx, client, id)
+	if err == nil {
+		messages, err = supportreadback.Messages(ctx, client, id)
+	}
+	if err != nil {
+		supportEvidenceFailure(c, err)
+		return nil, false
+	}
+	return gin.H{"accountId": acc.ID, "accountName": acc.Name, "ticket": ticket, "messages": messages}, true
 }
 
 // CreateSupportTicket 要求显式选择类别与产品,不发送已弃用 type 或付费支持专属优先级。
@@ -327,6 +340,18 @@ func UpdateSupportTicket(state *app.State) gin.HandlerFunc {
 		if err != nil {
 			return
 		}
+		if body.Action == "reply" {
+			if !supportReplyPreflight(c, client, id) {
+				return
+			}
+			path := fmt.Sprintf("/support/tickets/%d/reply", id)
+			if err = client.PostWithContext(c.Request.Context(), path, map[string]string{"body": body.Body}, nil); err != nil {
+				supportFailure(c, err, true)
+				return
+			}
+			c.JSON(200, gin.H{"status": "submitted"})
+			return
+		}
 		path := fmt.Sprintf("/support/tickets/%d", id)
 		var ticket struct {
 			State       string `json:"state"`
@@ -336,7 +361,7 @@ func UpdateSupportTicket(state *app.State) gin.HandlerFunc {
 			supportFailure(c, err, false)
 			return
 		}
-		if (body.Action == "close" && (ticket.State != "open" || !ticket.CanBeClosed)) || (body.Action == "reply" && ticket.State != "open") || (body.Action == "reopen" && ticket.State != "closed") {
+		if (body.Action == "close" && (ticket.State != "open" || !ticket.CanBeClosed)) || (body.Action == "reopen" && ticket.State != "closed") {
 			c.JSON(409, gin.H{"success": false, "error": "工单状态已变化或不允许此操作,请刷新后重试", "code": "SUPPORT_STATE_CONFLICT"})
 			return
 		}
@@ -345,8 +370,6 @@ func UpdateSupportTicket(state *app.State) gin.HandlerFunc {
 			payload = map[string]string{"body": body.Body}
 		}
 		switch body.Action {
-		case "reply":
-			err = client.PostWithContext(c.Request.Context(), path+"/reply", payload, nil)
 		case "close":
 			err = client.PostWithContext(c.Request.Context(), path+"/close", nil, nil)
 		case "reopen":

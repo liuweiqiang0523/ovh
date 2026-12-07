@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -13,28 +14,44 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ovh-buy/server/internal/app"
+	"github.com/ovh-buy/server/internal/storage"
 	"github.com/ovh-buy/server/internal/types"
 	ovhsdk "github.com/ovh/go-ovh/ovh"
 )
+
+type supportTransport func(*http.Request) (*http.Response, error)
+
+func (f supportTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func supportRequest(router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
+}
 
 type supportCall struct {
 	Method, Path, Host, Query string
 	Body                      map[string]interface{}
 }
 type supportMock struct {
-	mu        sync.Mutex
-	calls     []supportCall
-	status    string
-	canClose  bool
-	postCode  int
-	partial   bool
-	missingID bool
+	mu                       sync.Mutex
+	calls                    []supportCall
+	status                   string
+	canClose                 bool
+	postCode                 int
+	partial                  bool
+	missingID                bool
+	ticketJSON, messagesJSON string
+	ticketCode               int
+	replyResponse            func(*http.Request) (*http.Response, error)
 }
 
 // supportFixture 使用虚构账号和离线 transport,测试绝不发送真实客服工单。
 func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 	t.Helper()
-	st, _ := newWatchTestMonitor(t)
+	st := app.NewState(storage.Paths{}, nil, nil, nil)
 	mock := &supportMock{status: "open", canClose: true, postCode: 200}
 	st.Accounts = []types.OVHAccount{{ID: "eu", Name: "EU fixture", Endpoint: "ovh-eu", Zone: "IE", AppKey: "test", AppSecret: "test", ConsumerKey: "test", IsDefault: true}, {ID: "us", Name: "US fixture", Endpoint: "ovh-us", Zone: "US", AppKey: "test", AppSecret: "test", ConsumerKey: "test"}}
 	for _, account := range st.Accounts {
@@ -42,7 +59,7 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		client.Client = &http.Client{Transport: queuePreorderTransport(func(req *http.Request) (*http.Response, error) {
+		client.Client.Transport = supportTransport(func(req *http.Request) (*http.Response, error) {
 			mock.mu.Lock()
 			defer mock.mu.Unlock()
 			path := req.URL.Path
@@ -53,6 +70,9 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 				_ = json.NewDecoder(req.Body).Decode(&payload)
 			}
 			mock.calls = append(mock.calls, supportCall{Method: req.Method, Path: path, Host: req.URL.Host, Query: req.URL.RawQuery, Body: payload})
+			if req.Method == http.MethodPost && strings.HasSuffix(path, "/reply") && mock.replyResponse != nil {
+				return mock.replyResponse(req)
+			}
 			switch {
 			case strings.HasSuffix(path, "/auth/time"):
 				body = fmt.Sprint(time.Now().Unix())
@@ -68,13 +88,22 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 				if mock.partial {
 					body = `[123,124]`
 				}
-			case path == "/1.0/support/tickets/123":
+			case path == "/1.0/support/tickets/123", path == "/1.0/support/tickets/9007199254740993":
 				body = fmt.Sprintf(`{"ticketId":123,"ticketNumber":987654,"subject":"Fixture issue","state":%q,"category":"incident","product":"dedicated","canBeClosed":%t}`, mock.status, mock.canClose)
+				if mock.ticketJSON != "" {
+					body = mock.ticketJSON
+				}
+				if mock.ticketCode != 0 {
+					code = mock.ticketCode
+				}
 			case path == "/1.0/support/tickets/124":
 				code = 403
 				body = `{"message":"fixture permission denied"}`
-			case strings.HasSuffix(path, "/123/messages"):
+			case strings.HasSuffix(path, "/123/messages"), strings.HasSuffix(path, "/9007199254740993/messages"):
 				body = `[{"messageId":1,"body":"Line 1\nLine 2 <script>plain text</script>","from":"support","creationDate":"2026-10-30T01:00:00Z"}]`
+				if mock.messagesJSON != "" {
+					body = mock.messagesJSON
+				}
 			case req.Method == "POST":
 				code = mock.postCode
 				if code >= 400 {
@@ -91,7 +120,7 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 					mock.status = "closed"
 				case strings.HasSuffix(path, "/123/reopen"):
 					mock.status = "open"
-				case strings.HasSuffix(path, "/123/reply"):
+				case strings.HasSuffix(path, "/123/reply"), strings.HasSuffix(path, "/9007199254740993/reply"):
 				default:
 					t.Errorf("unexpected POST %s", path)
 				}
@@ -100,7 +129,7 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 				body = `{"message":"missing fixture"}`
 			}
 			return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
-		})}
+		})
 	}
 	r := gin.New()
 	r.GET("/options", GetSupportOptions(st))
@@ -109,6 +138,7 @@ func supportFixture(t *testing.T) (*app.State, *gin.Engine, *supportMock) {
 	r.POST("/tickets", CreateSupportTicket(st))
 	r.GET("/tickets/:ticket_id", GetSupportTicket(st))
 	r.POST("/tickets/:ticket_id", UpdateSupportTicket(st))
+	RegisterSupportReplyV1(r.Group(""), st)
 	return st, r, mock
 }
 
@@ -128,7 +158,7 @@ func (m *supportMock) posts() []supportCall {
 // 类别、产品、子类别是可选项列表,读取它们不会发起工单操作。
 func TestSupportOptionsAndReadOnlyAccountIsolation(t *testing.T) {
 	_, r, m := supportFixture(t)
-	w := payRequest(r, "GET", "/options?account=us", "")
+	w := supportRequest(r, "GET", "/options?account=us", "")
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -142,15 +172,15 @@ func TestSupportOptionsAndReadOnlyAccountIsolation(t *testing.T) {
 	if options.AccountID != "us" || len(options.Categories) != 3 || !supportMember("incident", options.Categories) || !supportMember("vps", options.Products) || !supportMember("down", options.Subcategories) {
 		t.Fatalf("missing official selections: %+v", options)
 	}
-	w = payRequest(r, "GET", "/services?account=us&product=dedicated", "")
+	w = supportRequest(r, "GET", "/services?account=us&product=dedicated", "")
 	if w.Code != 200 || w.Body.String() != `["ns-a.example","ns-b.example"]` {
 		t.Fatal(w.Code, w.Body)
 	}
-	w = payRequest(r, "GET", "/tickets?account=us&page=0&status=open", "")
+	w = supportRequest(r, "GET", "/tickets?account=us&page=0&status=open", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"accountId":"us"`) {
 		t.Fatal(w.Code, w.Body)
 	}
-	w = payRequest(r, "GET", "/tickets/123?account=us", "")
+	w = supportRequest(r, "GET", "/tickets/123?account=us", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Line 1\\nLine 2") {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -167,7 +197,7 @@ func TestSupportOptionsAndReadOnlyAccountIsolation(t *testing.T) {
 // 创建只透传已验证的官方字段,保留正文段落并返回号码/附加提示。
 func TestSupportCreateUsesSelectedCategories(t *testing.T) {
 	_, r, m := supportFixture(t)
-	w := payRequest(r, "POST", "/tickets?account=eu", `{"subject":"  Disk issue  ","body":"  First line\n\nSecond line  ","category":"incident","product":"dedicated","subcategory":"down","serviceName":" ns-a.example ","type":"criticalIntervention","impact":"high"}`)
+	w := supportRequest(r, "POST", "/tickets?account=eu", `{"subject":"  Disk issue  ","body":"  First line\n\nSecond line  ","category":"incident","product":"dedicated","subcategory":"down","serviceName":" ns-a.example ","type":"criticalIntervention","impact":"high"}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Fixture notice") {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -185,13 +215,13 @@ func TestSupportCreateUsesSelectedCategories(t *testing.T) {
 func TestSupportRejectsInvalidInputBeforeSending(t *testing.T) {
 	_, r, m := supportFixture(t)
 	for _, body := range []string{`{}`, `{"subject":"x","body":"x","product":"vps"}`, `{"subject":"x","body":"x","category":"other","product":"vps"}`, `{"subject":"x","body":"x","category":"billing","product":"invalid"}`, `{"subject":"x","body":"x","category":"billing","product":"vps","subcategory":"invalid"}`, `{"subject":" ","body":"x","category":"billing","product":"vps"}`} {
-		w := payRequest(r, "POST", "/tickets?account=eu", body)
+		w := supportRequest(r, "POST", "/tickets?account=eu", body)
 		if w.Code != 400 {
 			t.Fatal(w.Code, w.Body)
 		}
 	}
 	for _, path := range []string{"/tickets?page=-1", "/tickets?page=not-a-number", "/tickets?status=unknown", "/tickets/987654", "/tickets/bad", "/options?account=missing"} {
-		w := payRequest(r, "GET", path, "")
+		w := supportRequest(r, "GET", path, "")
 		if w.Code < 400 {
 			t.Fatal(path, w.Code, w.Body)
 		}
@@ -205,7 +235,7 @@ func TestSupportRejectsInvalidInputBeforeSending(t *testing.T) {
 func TestSupportListKeepsPartialFailureVisible(t *testing.T) {
 	_, r, m := supportFixture(t)
 	m.partial = true
-	w := payRequest(r, "GET", "/tickets?account=eu", "")
+	w := supportRequest(r, "GET", "/tickets?account=eu", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"failedCount":1`) || !strings.Contains(w.Body.String(), `"ticketId":124`) || !strings.Contains(w.Body.String(), "fixture permission denied") || !strings.Contains(w.Body.String(), `"code":"SUPPORT_REQUEST_FAILED"`) || !strings.Contains(w.Body.String(), `"params":`) {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -215,7 +245,7 @@ func TestSupportListKeepsPartialFailureVisible(t *testing.T) {
 func TestSupportReplyCloseAndReopenStateChecks(t *testing.T) {
 	_, r, m := supportFixture(t)
 	for _, action := range []string{"reply", "close", "reopen"} {
-		w := payRequest(r, "POST", "/tickets/123?account=eu", fmt.Sprintf(`{"action":%q,"body":"Reason\nDetails"}`, action))
+		w := supportRequest(r, "POST", "/tickets/123?account=eu", fmt.Sprintf(`{"action":%q,"body":"Reason\nDetails"}`, action))
 		if w.Code != 200 {
 			t.Fatal(action, w.Code, w.Body)
 		}
@@ -226,13 +256,13 @@ func TestSupportReplyCloseAndReopenStateChecks(t *testing.T) {
 	}
 	m.canClose = false
 	for _, body := range []string{`{"action":"close"}`, `{"action":"delete"}`, `{"action":"reply","body":" "}`, `{"action":"reopen","body":"reason"}`} {
-		w := payRequest(r, "POST", "/tickets/123?account=eu", body)
+		w := supportRequest(r, "POST", "/tickets/123?account=eu", body)
 		if w.Code < 400 {
 			t.Fatal(w.Code, w.Body)
 		}
 	}
 	m.status = "closed"
-	w := payRequest(r, "POST", "/tickets/123?account=eu", `{"action":"reply","body":"text"}`)
+	w := supportRequest(r, "POST", "/tickets/123?account=eu", `{"action":"reply","body":"text"}`)
 	if w.Code != 409 {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -245,7 +275,7 @@ func TestSupportReplyCloseAndReopenStateChecks(t *testing.T) {
 func TestSupportAmbiguousCreateIsNotRetried(t *testing.T) {
 	_, r, m := supportFixture(t)
 	m.postCode = 503
-	w := payRequest(r, "POST", "/tickets?account=eu", `{"subject":"Fixture","body":"Fixture","category":"assistance","product":"vps"}`)
+	w := supportRequest(r, "POST", "/tickets?account=eu", `{"subject":"Fixture","body":"Fixture","category":"assistance","product":"vps"}`)
 	if w.Code != 502 || len(m.posts()) != 1 || !strings.Contains(w.Body.String(), "核对") {
 		t.Fatal(w.Code, w.Body, len(m.posts()))
 	}
@@ -255,7 +285,7 @@ func TestSupportAmbiguousCreateIsNotRetried(t *testing.T) {
 func TestSupportCreateMissingIDRequiresReconciliation(t *testing.T) {
 	_, r, m := supportFixture(t)
 	m.missingID = true
-	w := payRequest(r, "POST", "/tickets?account=eu", `{"subject":"Fixture","body":"Fixture","category":"assistance","product":"vps"}`)
+	w := supportRequest(r, "POST", "/tickets?account=eu", `{"subject":"Fixture","body":"Fixture","category":"assistance","product":"vps"}`)
 	if w.Code != 502 || len(m.posts()) != 1 || !strings.Contains(w.Body.String(), "核对") {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -265,7 +295,7 @@ func TestSupportCreateMissingIDRequiresReconciliation(t *testing.T) {
 func TestSupportRejectsOversizedBody(t *testing.T) {
 	_, r, m := supportFixture(t)
 	body := `{"subject":"Fixture","category":"assistance","product":"vps","body":"` + strings.Repeat("x", 1<<20) + `"}`
-	w := payRequest(r, "POST", "/tickets?account=eu", body)
+	w := supportRequest(r, "POST", "/tickets?account=eu", body)
 	if w.Code != 400 || len(m.posts()) != 0 {
 		t.Fatal(w.Code, len(m.posts()))
 	}
@@ -274,7 +304,7 @@ func TestSupportRejectsOversizedBody(t *testing.T) {
 // 标题筛选透传给上游分页查询,不能只过滤当前页导致漏掉历史工单。
 func TestSupportSubjectSearchBeforePagination(t *testing.T) {
 	_, router, mock := supportFixture(t)
-	response := payRequest(router, "GET", "/tickets?account=us&page=2&status=open&subject=%20Disk%20issue%20", "")
+	response := supportRequest(router, "GET", "/tickets?account=us&page=2&status=open&subject=%20Disk%20issue%20", "")
 	if response.Code != 200 {
 		t.Fatal(response.Code, response.Body.String())
 	}
@@ -313,7 +343,7 @@ func TestSupportValidationProvidesTranslationCodes(t *testing.T) {
 		{"POST", "/tickets/123", `{"action":"reopen","body":"Reason"}`, "SUPPORT_STATE_CONFLICT"},
 	}
 	for _, tc := range cases {
-		w := payRequest(router, tc.method, tc.path, tc.body)
+		w := supportRequest(router, tc.method, tc.path, tc.body)
 		var result struct {
 			Success     bool
 			Error, Code string

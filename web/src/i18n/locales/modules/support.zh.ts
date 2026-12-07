@@ -144,7 +144,7 @@ export const supportApiZh = {
   SUPPORT_SEARCH_TOO_LONG: "工单搜索标题不能超过 255 个字符。",
   SUPPORT_TICKET_ID_INVALID: "工单内部 ID 无效。",
   SUPPORT_DETAIL_INVALID:
-    "OVH 返回的工单详情缺少或包含错误的内部 ID,请刷新后核对。",
+    "无法核对 OVH 工单详情或消息,请刷新后检查。",
   SUPPORT_PAYLOAD_INVALID: "工单参数格式不正确或正文过大,请检查输入后重试。",
   SUPPORT_FIELDS_INVALID: "请填写标题和正文,并选择有效类别、产品及子类别。",
   SUPPORT_CREATE_UNCONFIRMED:
@@ -152,6 +152,10 @@ export const supportApiZh = {
   SUPPORT_ACTION_INVALID: "无效的工单操作。",
   SUPPORT_BODY_REQUIRED: "请填写回复或重新打开工单的理由。",
   SUPPORT_STATE_CONFLICT: "工单状态已变化或不允许此操作,请刷新后重试。",
+  SUPPORT_REQUEST_FAILED_REDACTED:
+    "无法读取 OVH 工单,请核对账户权限并刷新工单。",
+  SUPPORT_SUBMISSION_UNCONFIRMED_REDACTED:
+    "提交结果未能确认,请刷新工单或到 OVH 官网核对,避免重复发送。",
   SUPPORT_REQUEST_FAILED:
     "OVH 工单请求失败,请核对账户权限和工单状态。原文:{{detail}}",
   SUPPORT_SUBMISSION_UNCONFIRMED:

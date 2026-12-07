@@ -15,14 +15,18 @@ assert sorted(compiled) == expected, (compiled, expected)
 assert len(set(compiled)) == len(compiled)
 for name in ('SupportData.swift', 'SupportModel.swift', 'SupportScreen.swift'):
     text = (root / 'OVHPanel' / name).read_text()
-    assert 'httpMethod' not in text and 'method:' not in text and 'body: JSON' not in text
     assert 'WebView' not in text and 'chat/session' not in text
+    assert '"close"' not in text and '"reopen"' not in text, name
+    if name == 'SupportData.swift':
+        assert text.count('method: "POST"') == 1 and 'send(supportReplyPath(id, capability.contract)' in text and '/reply/\\(contract.rawValue)' in text and 'let action' not in text
+    else:
+        assert 'httpMethod' not in text and 'method:' not in text and 'body: JSON' not in text
 for name in ('AccountInventoryData.swift', 'AccountInventoryModel.swift', 'AccountInventoryScreen.swift'):
     text = (root / 'OVHPanel' / name).read_text()
     for forbidden in ('httpMethod', 'proxy-test', 'proxy-check', '/verify', 'set-default', '"POST"', '"PUT"', '"DELETE"'):
         assert forbidden not in text, (name, forbidden)
     assert 'appKey' not in text or 'CodingKeys' in text
-print(f'Source membership passed: {len(expected)} Swift files; support and account inventory read-only surface lint passed')
+print(f'Source membership passed: {len(expected)} Swift files; support reply-only and account inventory read-only surface lint passed')
 
 queue = (root / 'OVHPanel/QueueScreen.swift').read_text()
 assert '本轮耗时' not in queue and '最近记录轮次' in queue, 'timing must be labeled as a recorded round'

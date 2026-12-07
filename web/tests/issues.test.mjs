@@ -636,6 +636,15 @@ test("support errors and partial rows update with language while keeping OVH det
       assert.ok(message.includes(failure.params.detail));
       assert.equal(apiMessage({ response: { data: { error: "Vendor original", code: "FUTURE_CODE" } } }), "Vendor original");
       assert.equal(bodyMessage({ message: "Legacy message" }), "Legacy message");
+      for (const [code, english, chinese] of [
+        ["SUPPORT_REQUEST_FAILED", /could not read the OVH ticket/i, /无法读取 OVH 工单/],
+        ["SUPPORT_DETAIL_INVALID", /ticket details or messages/i, /工单详情或消息/],
+        ["SUPPORT_SUBMISSION_UNCONFIRMED", /before sending again/, /避免重复发送/],
+      ]) {
+        const sanitized = apiMessage({ response: { data: { error: "fallback", code } } });
+        assert.match(sanitized, lang === "en" ? english : chinese);
+        assert.doesNotMatch(sanitized, /Details:|原文:|\{\{|Fixture rejection/);
+      }
       const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(SupportTickets)));
       assert.ok(html.includes(failure.params.detail));
       assert.doesNotMatch(html, /中文默认错误/);

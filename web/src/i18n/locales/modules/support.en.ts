@@ -152,7 +152,7 @@ export const supportApiEn: typeof supportApiZh = {
     "The ticket subject search cannot exceed 255 characters.",
   SUPPORT_TICKET_ID_INVALID: "Invalid internal ticket ID.",
   SUPPORT_DETAIL_INVALID:
-    "OVH returned ticket details with a missing or incorrect internal ID. Refresh and check the ticket.",
+    "Could not verify the OVH ticket details or messages. Refresh and check the ticket.",
   SUPPORT_PAYLOAD_INVALID:
     "The ticket request is malformed or too large. Check the input and retry.",
   SUPPORT_FIELDS_INVALID:
@@ -163,6 +163,10 @@ export const supportApiEn: typeof supportApiZh = {
   SUPPORT_BODY_REQUIRED: "Enter a reply or a reason for reopening the ticket.",
   SUPPORT_STATE_CONFLICT:
     "The ticket status has changed or this action is unavailable. Refresh and retry.",
+  SUPPORT_REQUEST_FAILED_REDACTED:
+    "Could not read the OVH ticket. Check the account permissions and refresh the ticket.",
+  SUPPORT_SUBMISSION_UNCONFIRMED_REDACTED:
+    "The submission result is unconfirmed. Refresh the tickets or check the OVH Help Centre before sending again.",
   SUPPORT_REQUEST_FAILED:
     "The OVH ticket request failed. Check the account permissions and ticket status. Details: {{detail}}",
   SUPPORT_SUBMISSION_UNCONFIRMED:

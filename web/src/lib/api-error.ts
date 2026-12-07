@@ -44,7 +44,16 @@ export function bodyMessage(
 ): string | undefined {
   if (!data) return undefined;
   if (data.code) {
-    const key = `api.${data.code}`;
+    let key = `api.${data.code}`;
+    // Strict support reads and reply v1 omit upstream diagnostics. Legacy
+    // errors that still supply a detail keep their existing translation.
+    if (
+      (data.code === "SUPPORT_REQUEST_FAILED" ||
+        data.code === "SUPPORT_SUBMISSION_UNCONFIRMED") &&
+      (typeof data.params?.detail !== "string" || !data.params.detail.trim())
+    ) {
+      key += "_REDACTED";
+    }
     if (i18n.exists(key)) return i18n.t(key, data.params || {}) as string;
   }
   return data.error || data.message || undefined;

@@ -236,6 +236,7 @@ enum QueueAction: Equatable {
 enum PanelError: Error, Equatable, Codable {
     case alreadyOrdered, rescueBootChanged, receiptStorageUnavailable, receiptOutcomeUnknown, burstUnsupported
     case rescueExitUnavailable, rescueExitUntrackable, rescueExitRebootFailed, rescueExitAlreadyRequested, rescueExitBootWriteFailed
+    case supportReplyStateConflict
     case offline, invalidResponse, redirect, invalidSession, setupRequired, badCredentials, rateLimited, http(Int)
 
     var message: String {
@@ -250,6 +251,7 @@ enum PanelError: Error, Equatable, Codable {
         case .rescueExitRebootFailed: return "面板确认已写入硬盘启动项，但未能确认重启请求。"
         case .rescueExitAlreadyRequested: return "面板确认已写入硬盘启动项。OVH 报告已有重启请求，但未返回新任务，无法确认该重启采用的启动项。"
         case .rescueExitBootWriteFailed: return "面板无法确认启动项写入；本次未请求重启。请刷新核对启动项。"
+        case .supportReplyStateConflict: return "面板未发送回复：工单状态已变化。请核对最新状态后再决定。"
         case .offline: return "无法连接。请检查网络、面板地址和 HTTPS 证书。"
         case .invalidResponse: return "面板返回了无法读取的数据。请检查当前地址是否支持面板 API。"
         case .redirect: return "API 返回了重定向。请检查面板地址或反向代理配置。"
@@ -504,6 +506,7 @@ struct PanelAPI {
 
     func send<T: Decodable>(_ path: String, token: String? = nil, method: String? = nil, body: Data? = nil,
                             query: [URLQueryItem]? = nil, inspect: ((HTTPURLResponse, Data) throws -> Void)? = nil,
+                            inspectHTTPError: ((Data) throws -> Void)? = nil,
                             mapHTTPError: ((Int, String?, Data) -> PanelError?)? = nil,
                             formEncodedQuery: Bool = false, timeout: TimeInterval = 20) async throws -> T {
         // The web client uses origin-root /api even when its entry URL contains a path.
@@ -539,6 +542,7 @@ struct PanelAPI {
         let status = http.statusCode
         if (300..<400).contains(status) { throw PanelError.redirect }
         guard (200..<300).contains(status) else {
+            try inspectHTTPError?(data)
             let code = (try? JSONDecoder().decode(ErrorCode.self, from: data))?.code
             if let error = mapHTTPError?(status, code, data) { throw error }
             switch (status, code) {
@@ -550,8 +554,8 @@ struct PanelAPI {
             default: throw PanelError.http(status)
             }
         }
-        guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw PanelError.invalidResponse }
         try inspect?(http, data)
+        guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw PanelError.invalidResponse }
         return result
     }
 }
