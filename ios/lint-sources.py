@@ -36,3 +36,31 @@ assert 'unpaidOrders(history, now: context.date)' in queue, 'recompute unpaid me
 assert 'isDeadlineEstimated' in queue and '预计剩余' in queue, 'label fallback payment deadline as estimated'
 assert '筛选子集' in queue, 'mark grouped counts and status as filtered when applicable'
 print('Queue inspection source presentation lint passed')
+
+app = (root / 'OVHPanel/OVHPanelApp.swift').read_text()
+home = (root / 'OVHPanel/NativeDashboard.swift').read_text().split('struct StockScreen:', 1)[0]
+assert 'if model.access == .ready {\n                BusinessTabs(' in app, 'root must admit tabs only when ready'
+assert 'else {\n                LoginScreen(' in app, 'root must present an independent login screen'
+assert app.count('TabView(') == 1 and app.index('TabView(') > app.index('struct BusinessTabs:'), 'tabs belong to the admitted subtree'
+assert '.id(model.sessionID)' in app.split('struct BusinessTabs:', 1)[0] and '@State private var tab: Tab = .home' in app, 'a new session starts on the overview'
+assert 'SecureField(' not in home and 'signIn(' not in home and 'case .loginRequired' not in home, 'no login in the overview tab'
+login = app.split('struct LoginScreen:', 1)[1].split('struct AddressEditor:', 1)[0]
+assert 'TextField("https://"' in login and 'SecureField(' in login and 'TabView(' not in login
+assert app.count('@AppStorage(') == 1 and '@AppStorage("panelHTTPSAddress")' in app
+editor = app.split('struct AddressEditor:', 1)[1]
+assert 'Button("取消") { dismiss() }' in editor, 'cancel only discards the local address draft'
+assert 'if model.signedIn && model.access == .ready' in app, 'keep the existing server management admission rule'
+assert '.disabled(model.isConnecting && model.access == .loginRequired)' in login, 'freeze the address while password login is in flight'
+panel = app.split('struct PanelView:', 1)[1].split('struct BusinessTabs:', 1)[0]
+assert 'ZStack {\n            if model.access == .ready' in panel and '\n        .task(id: address)' in panel, 'address task belongs to the concrete root, not the swapping child'
+assert '.onChange(of: model.sessionID) { _ in username = ""; password = "" }' in login, 'session reset must empty both credential fields'
+assert '.onChange(of: addressDraft) { _ in password = "" }' in login, 'address edits must empty the password'
+login_form = login.split('if model.access == .loginRequired {', 1)[1].split('.navigationTitle', 1)[0]
+assert 'Button("重新检查", action: connect)' in login_form, 'login-required screen needs a separate recheck'
+assert 'await model.recheckConnection(expectedSession: session)' in login, 'recheck must use the status path with the captured session'
+assert 'session == model.sessionID' in login, 'queued login must reject a replaced session'
+assert '!Task.isCancelled' in panel and 'address == PanelAddress.parse(storedAddress)' in panel, 'obsolete root address tasks must not reconnect'
+assert '.accessibilityLabel("面板 HTTPS 地址")' in login and '.accessibilityLabel("密码")' in login
+assert '.keyboardType(.URL)' in login and '.textInputAutocapitalization(.never)' in login
+assert 'if #available(iOS 26.0, *)' in app and '.buttonStyle(.borderedProminent)' in app, 'keep iOS 16 action fallback'
+print('Native root login wiring lint passed')

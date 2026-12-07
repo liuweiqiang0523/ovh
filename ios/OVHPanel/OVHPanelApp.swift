@@ -17,10 +17,38 @@ struct OVHPanelApp: App {
 
 @MainActor
 private struct PanelView: View {
-    private enum Tab: Hashable { case home, services, stock, queue, monitoring }
     @AppStorage("panelHTTPSAddress") private var storedAddress = ""
     @StateObject private var privacy = NetworkPrivacy()
     @StateObject private var model = DashboardModel(receiptStorage: LocalServiceReceiptStorage.app)
+    private var address: URL? { PanelAddress.parse(storedAddress) }
+
+    var body: some View {
+        let address = self.address
+        // Keep the address task on a concrete root when admission swaps children.
+        ZStack {
+            if model.access == .ready {
+                BusinessTabs(storedAddress: $storedAddress, model: model)
+                    .id(model.sessionID)
+            } else {
+                LoginScreen(storedAddress: $storedAddress, model: model)
+            }
+        }
+        .environmentObject(privacy)
+        .tint(Color(red: 0.28, green: 0.35, blue: 0.85))
+        .task(id: address) {
+            guard !Task.isCancelled, address == PanelAddress.parse(storedAddress) else { return }
+            if let address { await model.connect(PanelAPI(address: address)) }
+            else { model.disconnect() }
+        }
+    }
+}
+
+@MainActor
+private struct BusinessTabs: View {
+    private enum Tab: Hashable { case home, services, stock, queue, monitoring }
+    @Binding var storedAddress: String
+    @ObservedObject var model: DashboardModel
+    @EnvironmentObject private var privacy: NetworkPrivacy
     @State private var tab: Tab = .home
     @State private var editing = false
     @State private var showingSettings = false
@@ -75,10 +103,6 @@ private struct PanelView: View {
         }
         .environmentObject(privacy)
         .tint(Color(red: 0.28, green: 0.35, blue: 0.85))
-        .task(id: address) {
-            if let address { await model.connect(PanelAPI(address: address)) }
-            else { model.disconnect() }
-        }
         .sheet(isPresented: $showingSettings, onDismiss: { editing = false }) {
             NavigationStack {
                 settingsScreen.toolbar {
@@ -146,6 +170,138 @@ private struct PanelView: View {
         .confirmationDialog("退出原生会话？", isPresented: $signingOut, titleVisibility: .visible) {
             Button("退出", role: .destructive) { model.signOut(); tab = .home; showingSettings = false }
             Button("取消", role: .cancel) {}
+        }
+    }
+}
+
+@MainActor
+private struct LoginScreen: View {
+    @Binding var storedAddress: String
+    @ObservedObject var model: DashboardModel
+    @State private var addressDraft = ""
+    @State private var username = ""
+    @State private var password = ""
+    @FocusState private var focus: Field?
+    private enum Field { case address, username, password }
+    private var address: URL? { PanelAddress.parse(addressDraft) }
+    private var unchanged: Bool { address == PanelAddress.parse(storedAddress) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Image("BrandMark").resizable().scaledToFit().frame(width: 64, height: 64)
+                            .accessibilityHidden(true)
+                        Text("幻影狙击手").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                        Text("连接你的面板").foregroundStyle(.secondary)
+                    }.padding(.vertical, 12)
+                }
+                Section {
+                    TextField("https://", text: $addressDraft)
+#if os(iOS)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+#endif
+                        .autocorrectionDisabled()
+                        .focused($focus, equals: .address)
+                        .accessibilityLabel("面板 HTTPS 地址")
+                        .accessibilityIdentifier("login.address")
+                        .disabled(model.isConnecting && model.access == .loginRequired)
+                    if !unchanged || model.access == .unconfigured || (model.access == .checking && !model.isConnecting) {
+                        Button(unchanged ? "重试连接" : "保存并连接", action: connect)
+                            .disabled(address == nil)
+                    }
+                } header: { Text("面板 HTTPS 地址") } footer: {
+                    Text("可包含端口与路径；不含账号、查询参数或片段。只保存 HTTPS 地址，不保存密码或原生会话令牌。")
+                }
+                if unchanged {
+                    if let error = model.connectionError {
+                        Section { Notice(text: error.message).accessibilityIdentifier("login.error") }
+                    }
+                    if model.access == .checking && model.isConnecting {
+                        Section { ProgressView("正在检查面板…") }
+                    }
+                    if model.access == .setupRequired {
+                        Section("初始化面板") {
+                            Notice(text: PanelError.setupRequired.message)
+                            if let address { Link("在系统浏览器初始化", destination: address) }
+                            Button("重新检查", action: connect)
+                        }
+                    }
+                    if model.access == .loginRequired {
+                        Section("登录面板") {
+                            TextField("用户名", text: $username)
+#if os(iOS)
+                                .textContentType(.username)
+                                .textInputAutocapitalization(.never)
+#endif
+                                .autocorrectionDisabled()
+                                .focused($focus, equals: .username)
+                                .submitLabel(.next)
+                                .onSubmit { focus = .password }
+                                .accessibilityLabel("用户名")
+                            SecureField("密码", text: $password)
+#if os(iOS)
+                                .textContentType(.password)
+#endif
+                                .focused($focus, equals: .password)
+                                .submitLabel(.go)
+                                .onSubmit(signIn)
+                                .accessibilityLabel("密码")
+                            Button("登录", action: signIn)
+                                .panelPrimaryAction()
+                                .disabled(!canSignIn)
+                                .accessibilityIdentifier("login.submit")
+                            Button("重新检查", action: connect)
+                                .disabled(model.isConnecting)
+                                .accessibilityIdentifier("login.recheck")
+                            if model.isConnecting { ProgressView("正在登录…") }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("连接与登录")
+        }
+        .onAppear { addressDraft = storedAddress }
+        .onChange(of: storedAddress) { addressDraft = $0 }
+        .onChange(of: addressDraft) { _ in password = "" }
+        .onChange(of: model.sessionID) { _ in username = ""; password = "" }
+    }
+
+    private var canSignIn: Bool {
+        unchanged && model.access == .loginRequired && !model.isConnecting &&
+        !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
+
+    private func connect() {
+        guard let address, !(unchanged && model.isConnecting) else { return }
+        focus = nil
+        password = ""
+        if address != PanelAddress.parse(storedAddress) {
+            model.disconnect()
+            storedAddress = address.absoluteString
+        } else {
+            let session = model.sessionID
+            Task {
+                guard address == self.address, address == PanelAddress.parse(storedAddress) else { return }
+                await model.recheckConnection(expectedSession: session)
+            }
+        }
+    }
+
+    private func signIn() {
+        guard canSignIn, let address else { return }
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = password
+        let session = model.sessionID
+        password = ""
+        focus = nil
+        Task {
+            guard session == model.sessionID, address == self.address,
+                  address == PanelAddress.parse(storedAddress) else { return }
+            await model.signIn(username: user, password: input)
         }
     }
 }

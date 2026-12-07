@@ -11,8 +11,6 @@ struct HomeScreen: View {
     let stock: () -> Void
     let queue: () -> Void
     let monitoring: () -> Void
-    @State private var username = ""
-    @State private var passphrase = ""
 
     var body: some View {
         List {
@@ -27,75 +25,22 @@ struct HomeScreen: View {
                 }.padding(.vertical, 6)
             }
             if let error = model.connectionError { Section { Notice(text: error.message) } }
-            switch model.access {
-            case .unconfigured:
-                Section { Button("设置 HTTPS 地址", action: settings) }
-            case .checking:
-                Section {
-                    if model.isConnecting { ProgressView("正在检查面板…") }
-                    else {
-                        Button("重试连接", action: reconnect)
-                        Button("检查地址", action: settings)
-                    }
+            Section("快捷操作") {
+                NavigationLink { SupportScreen(model: model.support) } label: {
+                    Label("OVH 支持工单", systemImage: "lifepreserver")
                 }
-            case .setupRequired:
-                Section {
-                    Notice(text: PanelError.setupRequired.message)
-                    Button("前往设置", action: settings)
-                    Button("重新检查", action: reconnect)
+                NavigationLink { QueueCreateScreen(model: model) } label: {
+                    Label("创建抢购任务", systemImage: "plus.circle")
                 }
-            case .loginRequired:
-                Section("登录面板") {
-                    TextField("用户名", text: $username)
-#if os(iOS)
-                        .textContentType(.username)
-                        .textInputAutocapitalization(.never)
-#endif
-                        .autocorrectionDisabled()
-                    SecureField("密码", text: $passphrase)
-#if os(iOS)
-                        .textContentType(.password)
-#endif
-                    Button("登录", action: signIn)
-                        .panelPrimaryAction()
-                        .disabled(model.isConnecting || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passphrase.isEmpty)
-                    if model.isConnecting { ProgressView("正在登录…") }
-                }
-            case .ready:
-                Section("快捷操作") {
-                    NavigationLink { SupportScreen(model: model.support) } label: {
-                        Label("OVH 支持工单", systemImage: "lifepreserver")
-                    }
-                    NavigationLink { QueueCreateScreen(model: model) } label: {
-                        Label("创建抢购任务", systemImage: "plus.circle")
-                    }
-                }
-                Section {
-                    shortcut("库存", icon: "shippingbox", value: summary(model.catalog) { "\($0.servers.count) 种机型" }, action: stock)
-                    shortcut("队列", icon: "list.bullet.rectangle", value: summary(model.queue) { "\($0.count) 项任务" }, action: queue)
-                    shortcut("监控", icon: "waveform.path", value: summary(model.monitor) { $0.running ? "运行中" : "已停止" }, action: monitoring)
-                } header: { Text("运行概况") } footer: { Text("任务和监控在服务端运行，关闭 App 不会停止它们。已购独服和 VPS 请在「服务器」管理。") }
             }
+            Section {
+                shortcut("库存", icon: "shippingbox", value: summary(model.catalog) { "\($0.servers.count) 种机型" }, action: stock)
+                shortcut("队列", icon: "list.bullet.rectangle", value: summary(model.queue) { "\($0.count) 项任务" }, action: queue)
+                shortcut("监控", icon: "waveform.path", value: summary(model.monitor) { $0.running ? "运行中" : "已停止" }, action: monitoring)
+            } header: { Text("运行概况") } footer: { Text("任务和监控在服务端运行，关闭 App 不会停止它们。已购独服和 VPS 请在「服务器」管理。") }
         }
         .navigationTitle("首页")
         .panelRefresh(model, .all)
-        .onChange(of: model.sessionID) { _ in username = ""; passphrase = "" }
-    }
-
-    private func reconnect() {
-        guard let address else { return }
-        Task { await model.connect(PanelAPI(address: address)) }
-    }
-
-    private func signIn() {
-        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let input = passphrase
-        let session = model.sessionID
-        passphrase = ""
-        Task {
-            guard session == model.sessionID else { return }
-            await model.signIn(username: user, password: input)
-        }
     }
 
     private func shortcut(_ title: String, icon: String, value: String, action: @escaping () -> Void) -> some View {
@@ -315,7 +260,7 @@ struct AccessRow: View {
     let goHome: () -> Void
     var body: some View {
         Section {
-            Text("请先在首页连接或登录面板。")
+            Text("当前原生会话尚未就绪。")
             Button("前往首页", action: goHome)
         }
     }

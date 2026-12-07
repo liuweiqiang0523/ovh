@@ -104,6 +104,8 @@ final class DashboardModel: ObservableObject {
     }
 
     func connect(_ api: PanelAPI) async {
+        // SwiftUI may cancel an address task before it is first scheduled.
+        guard !Task.isCancelled else { return }
         resetSession()
         self.api = api
         access = .checking
@@ -113,6 +115,7 @@ final class DashboardModel: ObservableObject {
         let result = await attempt { try await api.authStatus() }
         guard generation == sessionID else { return }
         isConnecting = false
+        guard !Task.isCancelled else { return }
         switch result {
         case .success(let status):
             if status.setupRequired { access = .setupRequired }
@@ -128,14 +131,20 @@ final class DashboardModel: ObservableObject {
         }
     }
 
+    func recheckConnection(expectedSession: UUID) async {
+        guard expectedSession == sessionID, access != .ready, !isConnecting, let api else { return }
+        await connect(api)
+    }
+
     func signIn(username: String, password: String) async {
-        guard access == .loginRequired, !isConnecting, let api else { return }
+        guard !Task.isCancelled, access == .loginRequired, !isConnecting, let api else { return }
         isConnecting = true
         connectionError = nil
         let generation = sessionID
         let result = await attempt { try await api.signIn(username: username, password: password) }
         guard generation == sessionID else { return }
         isConnecting = false
+        guard !Task.isCancelled else { return }
         switch result {
         case .success(let token):
             self.token = token
