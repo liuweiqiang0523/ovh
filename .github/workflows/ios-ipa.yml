@@ -3,7 +3,7 @@ name: iOS unsigned IPA
 # The workflow intentionally lives off main, so use a branch-only push trigger.
 on:
   push:
-    branches: [ios-ipa]
+    branches: [ci/ios-login-ffe8ebfd0d44]
 
 permissions:
   contents: read
