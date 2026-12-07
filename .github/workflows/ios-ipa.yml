@@ -1,9 +1,9 @@
 name: iOS unsigned IPA
 
-# The workflow intentionally lives off main, so use a branch-only push trigger.
+# Compile-only verification; this branch does not deploy or publish releases.
 on:
   push:
-    branches: [ios-ipa]
+    branches: [ci/ios-fed496399b4062c44d9a9e5d715f416d9bffcbf3]
 
 permissions:
   contents: read
